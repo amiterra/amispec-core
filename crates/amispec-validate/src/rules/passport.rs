@@ -116,6 +116,10 @@ pub const IMAGE_ALLOWLIST: &[(&str, Option<&str>)] = &[
     ("ghcr.io", Some("cloudnative-pg")),
     ("ghcr.io", Some("altinity")),
     ("quay.io", Some("clickhouse")),
+    // PoC 02 decision (2026-11-19): locally vendored product images (garbd
+    // arbitrator, hello-app) built and imported into fleet nodes by
+    // poc/02/scripts/fetch-*-image.sh — no public registry host.
+    ("h1", None),
 ];
 
 /// GR-META-005: platform-reserved slugs (never claimable); `amiterra` is

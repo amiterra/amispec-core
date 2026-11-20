@@ -73,6 +73,9 @@ pub struct PassportSummary {
     pub backup: Option<BackupSummary>,
     /// Whether any `provides[]` declares a provisioner (04a jobs).
     pub has_provisioner: bool,
+    /// `provides[].dialect` of the primary datastore (SQL migration runner
+    /// selection: psql vs mariadb).
+    pub dialect: Option<String>,
     /// `workload.configMounts` (volumes for scripts/secrets).
     pub config_mounts: Vec<ConfigMountDecl>,
     /// `hardwareAndKernel.resources.shmSizeMb` (hugepages budget for adapters).
@@ -389,6 +392,14 @@ impl PassportSummary {
             .and_then(|v| v.as_sequence())
             .map(|s| s.iter().any(|p| p.get("provisioner").is_some()))
             .unwrap_or(false);
+        let dialect = doc
+            .get("interfaces")
+            .and_then(|v| v.get("provides"))
+            .and_then(|v| v.as_sequence())
+            .and_then(|s| s.first())
+            .and_then(|p| p.get("dialect"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
         let mut config_mounts = Vec::new();
         if let Some(cm) = doc.get("workload").and_then(|v| v.get("configMounts")).and_then(|v| v.as_sequence()) {
             for m in cm {
@@ -577,6 +588,7 @@ impl PassportSummary {
             processes,
             backup,
             has_provisioner,
+            dialect,
             config_mounts,
             shm_size_mb,
             env_decls,
@@ -698,6 +710,7 @@ mod tests {
             processes: BTreeMap::new(),
             backup: None,
             has_provisioner: false,
+            dialect: None,
             config_mounts: Vec::new(),
             shm_size_mb: None,
             env_decls: Vec::new(),
@@ -741,6 +754,7 @@ mod tests {
             processes: BTreeMap::new(),
             backup: None,
             has_provisioner: false,
+            dialect: None,
             config_mounts: Vec::new(),
             shm_size_mb: None,
             env_decls: Vec::new(),

@@ -1066,13 +1066,14 @@ spec:
   - toEntities:
     - cluster
     - host
-  - toEndpoints:
-    - matchLabels:
-        k8s:k8s-app: kube-dns
-    toPorts:
+  - toPorts:
     - ports:
       - port: '53'
         protocol: ANY
+    toServices:
+    - k8sService:
+        namespace: kube-system
+        serviceName: kube-dns
   endpointSelector: {}
 ---
 apiVersion: cilium.io/v2
@@ -1086,9 +1087,10 @@ metadata:
   namespace: dmz-public
 spec:
   egress:
-  - toEndpoints:
-    - matchLabels:
-        k8s:k8s-app: kube-dns
+  - toServices:
+    - k8sService:
+        namespace: kube-system
+        serviceName: kube-dns
   endpointSelector:
     matchLabels:
       app.kubernetes.io/name: web
@@ -1104,9 +1106,20 @@ metadata:
   namespace: default
 spec:
   egress:
-  - toEndpoints:
-    - matchLabels:
-        k8s:k8s-app: kube-dns
+  - toServices:
+    - k8sService:
+        namespace: kube-system
+        serviceName: kube-dns
+  - toServices:
+    - k8sService:
+        namespace: dmz-public
+        serviceName: web
+    - k8sService:
+        namespace: dmz-public
+        serviceName: web-ro
+    - k8sService:
+        namespace: dmz-public
+        serviceName: web-pooler-rw
   endpointSelector:
     matchLabels:
       app.kubernetes.io/name: keycloak

@@ -65,7 +65,7 @@ use amispec_schema::TopologyBlueprint;
 use manifest::Builder;
 
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Compiler options.
@@ -144,6 +144,7 @@ pub fn compile(
         };
         let mut adapter_outputs: BTreeMap<String, adapter::AdapterOutput> = BTreeMap::new();
         let mut operator_installs: BTreeMap<String, String> = BTreeMap::new();
+        let mut packs_done: BTreeSet<String> = BTreeSet::new();
         for comp in &cluster.components {
             let Some(ps) = passports.get(&comp.passport) else { continue };
             let Some(ospec) = &ps.operator_spec else { continue };
@@ -166,8 +167,19 @@ pub fn compile(
                 &std::env::temp_dir().join("amispec-adapter-work"),
             )?;
             adapter_outputs.insert(comp.id.clone(), out);
-            for (op_name, raw) in adapter::operator_installs(pack)? {
-                operator_installs.entry(op_name).or_insert(raw);
+            // Install specs may list several files per operator (CRDs +
+            // release); merge them into one manifest. One pass per pack —
+            // N:1 dedup across components reusing the same operator.
+            if packs_done.insert(pack.dir.display().to_string()) {
+                for (op_name, raw) in adapter::operator_installs(pack)? {
+                    operator_installs
+                        .entry(op_name)
+                        .and_modify(|acc| {
+                            acc.push_str("\n---\n");
+                            acc.push_str(&raw);
+                        })
+                        .or_insert(raw);
+                }
             }
         }
         // Service-name derivation for bindings (GR-OPR-002): adapter names for
@@ -441,7 +453,7 @@ pub fn compile(
             .collect();
         b.docs(
             &format!("{root}/06-zero-trust-and-observability/netpols.yaml"),
-            &network_policies(&cluster.id, &native_comps, opts.provenance),
+            &network_policies(&cluster.id, &cluster, &native_comps, &provider_names, opts.provenance),
         );
         b.docs(
             &format!("{root}/06-zero-trust-and-observability/observability.yaml"),
@@ -672,6 +684,30 @@ fn outgoing_bindings<'a>(
         }
     }
     v
+}
+
+/// Dialect of the datastore the deploy process binds to — selects the SQL
+/// migration runner (psql vs mariadb). Prefers the binding declared as the
+/// `database` requirement, falls back to the first outgoing service binding.
+fn deploy_dialect(
+    comp: &amispec_schema::ComponentInstance,
+    cluster: &amispec_schema::Cluster,
+    passports: &PassportIndex,
+) -> String {
+    let bindings = outgoing_bindings(cluster, comp);
+    let b = bindings
+        .iter()
+        .find(|b| b.as_requirement.as_deref() == Some("database"))
+        .or_else(|| bindings.first());
+    let dialect = b.and_then(|b| {
+        cluster
+            .components
+            .iter()
+            .find(|c| c.id == b.to)
+            .and_then(|p| passports.get(&p.passport))
+            .and_then(|ps| ps.dialect.clone())
+    });
+    dialect.unwrap_or_else(|| "postgresql".into())
 }
 
 /// Internal service URL of a provider endpoint (name derivation contract:
@@ -1253,7 +1289,7 @@ fn workload_object(
         .and_then(|w| w.image_digest.clone())
         .or_else(|| passport_digest.map(String::from));
     let image_ref = match image_digest {
-        Some(d) => format!("{image_base}@{d}"),
+        Some(d) => pinned_ref(&image_base, &d),
         None => image_base,
     };
     // Resource envelope: explicit requests/limits from the topology, else the
@@ -1734,7 +1770,19 @@ fn migration_jobs(
             .path
             .clone()
             .unwrap_or_else(|| script.name.clone());
+        // Runner selection by provider dialect (the provider's
+        // `provides[].dialect`): PostgreSQL reads PG* env natively via psql;
+        // MySQL/MariaDB consumers declare the canonical DB_HOST/DB_USER/DB_NAME
+        // mapping and MYSQL_PWD (read natively by the mariadb client).
+        let dialect = deploy_dialect(comp, cluster, passports);
         let runner: Vec<String> = match script.runtime.as_str() {
+            "sql" if matches!(dialect.as_str(), "mysql" | "mariadb") => vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "exec mariadb -h\"$DB_HOST\" -u\"$DB_USER\" \"${{DB_NAME}}\" < /amispec/scripts/{script_key}"
+                ),
+            ],
             "sql" => vec![
                 "psql".into(),
                 "-v".into(),
@@ -1809,8 +1857,23 @@ fn migration_image(
         .and_then(|w| w.image_digest.clone())
         .or_else(|| ps.image_digest.clone());
     match digest {
-        Some(d) => format!("{base}@{d}"),
+        Some(d) => pinned_ref(&base, &d),
         None => base,
+    }
+}
+
+/// GR-IMG-001: pin `image@digest` for registry-hosted refs (host with a dot
+/// or port). Vendored local images (`h1/hello:local`) have no resolvable
+/// `name@digest` in the node image store — the digest stays the catalog-level
+/// pin (enforced at import time by the fetch-*-image.sh tooling) and the
+/// runtime ref stays bare.
+fn pinned_ref(base: &str, digest: &str) -> String {
+    let host = base.split('/').next().unwrap_or("");
+    let registry_hosted = base.contains('/') && (host.contains('.') || host.contains(':'));
+    if registry_hosted {
+        format!("{base}@{digest}")
+    } else {
+        base.to_string()
     }
 }
 
@@ -1856,10 +1919,13 @@ fn zone_namespaces(cluster: &amispec_schema::Cluster, provenance: bool) -> Vec<V
 
 fn network_policies(
     cluster_id: &str,
+    cluster: &amispec_schema::Cluster,
     comps: &[amispec_schema::ComponentInstance],
+    provider_names: &BTreeMap<String, BTreeMap<String, String>>,
     provenance: bool,
 ) -> Vec<Value> {
-    // kube-dns guard (always) + per-component default-deny egress stub
+    // kube-dns guard (always) + per-component egress: default-deny with the
+    // binding graph as the allow list (`egressDefaultMode: graph-only`).
     let mut out = vec![json!({
         "apiVersion": "cilium.io/v2",
         "kind": "CiliumNetworkPolicy",
@@ -1881,8 +1947,8 @@ fn network_policies(
                     "toEntities": ["cluster", "host"]
                 },
                 {
-                    "toEndpoints": [{
-                        "matchLabels": { "k8s:k8s-app": "kube-dns" }
+                    "toServices": [{
+                        "k8sService": { "namespace": "kube-system", "serviceName": "kube-dns" }
                     }],
                     "toPorts": [{ "ports": [{ "port": "53", "protocol": "ANY" }] }]
                 }
@@ -1896,6 +1962,37 @@ fn network_policies(
             labels.insert(LABEL_CLUSTER_ID.into(), json!(cluster_id));
             labels.insert(LABEL_STAGE.into(), json!("06-zero-trust-and-observability"));
         }
+        // Graph-only egress (the declared `egressDefaultMode`): allow the
+        // provider services of each declared service-binding, nothing else.
+        // DNS is allowed via the kube-dns Service (toServices): endpoint-label
+        // matching drops DNS on kube-proxy-replacement clusters and the
+        // `kube-dns` entity does not exist in all Cilium versions
+        // (found by PoC 02).
+        let mut egress = vec![json!({
+            "toServices": [{
+                "k8sService": { "namespace": "kube-system", "serviceName": "kube-dns" }
+            }]
+        })];
+        for b in outgoing_bindings(cluster, c) {
+            let Some(p) = cluster.components.iter().find(|p| p.id == b.to) else {
+                continue;
+            };
+            let mut svc_names: Vec<String> = vec![p.id.clone()];
+            if let Some(m) = provider_names.get(&p.id) {
+                for k in ["service", "rw", "ro", "pooler"] {
+                    if let Some(n) = m.get(k) {
+                        if !svc_names.contains(n) {
+                            svc_names.push(n.clone());
+                        }
+                    }
+                }
+            }
+            let to_services: Vec<Value> = svc_names
+                .iter()
+                .map(|n| json!({ "k8sService": { "namespace": ns_of(p), "serviceName": n } }))
+                .collect();
+            egress.push(json!({ "toServices": to_services }));
+        }
         out.push(json!({
             "apiVersion": "cilium.io/v2",
             "kind": "CiliumNetworkPolicy",
@@ -1908,9 +2005,7 @@ fn network_policies(
                 "endpointSelector": {
                     "matchLabels": { "app.kubernetes.io/name": c.id.clone() }
                 },
-                "egress": [
-                    { "toEndpoints": [{ "matchLabels": { "k8s:k8s-app": "kube-dns" } }] }
-                ]
+                "egress": Value::Array(egress)
             }
         }));
     }

@@ -259,6 +259,16 @@ pub fn evaluate(
             }
         }
     }
+    // Auxiliary product workloads (Design 0034 §3.7 `out.auxiliary[]`):
+    // in-family companions that are not one of the fixed CR slots
+    // (e.g. Galera arbitrator garbd, Database/User/Grant, one-shot Backup).
+    if let Some(arr) = obj.get("auxiliary").and_then(|a| a.as_array()) {
+        for d in arr {
+            if !d.is_null() {
+                docs.push(d.clone());
+            }
+        }
+    }
     if let Some(backup) = obj.get("backup").and_then(|b| b.as_object()) {
         for key in ["objectStore", "scheduledBackup"] {
             if let Some(d) = backup.get(key) {
