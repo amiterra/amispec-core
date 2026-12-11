@@ -42,8 +42,10 @@ pub fn check(root: &Map, catalog: &BTreeMap<String, PassportSlots>, out: &mut Ve
             location: String,
         }
         let mut edges: Vec<Edge> = Vec::new();
-        // GR-VER-001: components[].version MUST match the passport's effective
-        // version (explicit or derived from a version-ful image tag).
+        // GR-VER-001: components[].version MUST match the effective version of
+        // the **pinned rev** (`components[].passportRev`) — it feeds the label
+        // pin and provenance; a mismatch would lie about the pin. When no rev
+        // is pinned, the newest revision's version applies.
         for (pi, comp) in comps.iter().enumerate() {
             let Some(pref) = opt_str(comp, "passport") else {
                 continue;
@@ -51,14 +53,22 @@ pub fn check(root: &Map, catalog: &BTreeMap<String, PassportSlots>, out: &mut Ve
             let Some(pslots) = catalog.get(pref) else {
                 continue;
             };
-            if let Some(expected) = &pslots.version {
+            let pinned_rev = comp
+                .get("passportRev")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let expected = pinned_rev
+                .and_then(|r| pslots.rev_versions.get(&r))
+                .or(pslots.version.as_ref());
+            if let Some(expected) = expected {
                 if let Some(v) = opt_str(comp, "version") {
                     if v != expected.as_str() {
                         out.push(Finding::error(
                             format!("{cpath}.components[{pi}].version"),
                             "version-topology-mismatch",
                             format!(
-                                "component version `{v}` does not match passport `{pref}`                                  effective version `{expected}` (GR-VER-001)"
+                                "component version `{v}` does not match passport `{pref}` rev {} effective version `{expected}` (GR-VER-001)",
+                                pinned_rev.unwrap_or(pslots.rev)
                             ),
                         ));
                     }
@@ -516,6 +526,37 @@ clusters:
     fn version_must_match_passport_effective_version() {
         let yaml = PREFIX.replace("version: \"1.0.0\"", "version: \"2.0.0\"");
         let rep = validate_str_with_catalog("t", &yaml, &Options::default(), &catalog());
+        assert!(
+            rep.errors().any(|f| f.rule == "version-topology-mismatch"),
+            "{:?}",
+            rep.errors().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn version_must_match_the_pinned_rev_not_the_newest() {
+        // Multi-rev catalog: rev5 = 17.0.0, rev6 = 18.0.0. GR-VER-001 resolves
+        // the expected version against the pinned rev, not the newest one.
+        let mut cat = catalog();
+        cat.get_mut("test-org/postgresql")
+            .unwrap()
+            .rev_versions
+            .insert(5, "17.0.0".into());
+
+        // Pin rev5 with rev5's version → accepted.
+        let yaml = PREFIX
+            .replace("version: \"18.0.0\"", "version: \"17.0.0\"")
+            .replace("passportRev: 6", "passportRev: 5");
+        let rep = validate_str_with_catalog("t", &yaml, &Options::default(), &cat);
+        assert!(
+            !rep.errors().any(|f| f.rule == "version-topology-mismatch"),
+            "{:?}",
+            rep.errors().collect::<Vec<_>>()
+        );
+
+        // Pin rev6 while carrying rev5's version → mismatch against the pin.
+        let yaml = PREFIX.replace("version: \"18.0.0\"", "version: \"17.0.0\"");
+        let rep = validate_str_with_catalog("t", &yaml, &Options::default(), &cat);
         assert!(
             rep.errors().any(|f| f.rule == "version-topology-mismatch"),
             "{:?}",

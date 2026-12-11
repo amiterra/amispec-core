@@ -604,13 +604,15 @@ impl PassportSummary {
 
 /// Catalog lookup by passport id (or path).
 ///
-/// Also retains the raw passport YAML per id — the deployment bundle pins
-/// exact catalog content (Design Doc 0026 §1.1), so the compiler must be able
-/// to reproduce `catalog/<id>/rev<N>.yaml` byte-for-byte.
+/// Also retains the raw passport YAML per `(id, rev)` — the deployment bundle
+/// pins exact catalog content (Design Doc 0026 §1.1), so the compiler must be
+/// able to reproduce `catalog/<id>/rev<N>.yaml` byte-for-byte for the pinned
+/// revision (GR-VER-001: the pin `publisher.id.version-rev{N}` identifies the
+/// passport document).
 #[derive(Debug, Default, Clone)]
 pub struct PassportIndex {
-    inner: BTreeMap<String, PassportSummary>,
-    raw: BTreeMap<String, String>,
+    // id → rev → (summary, raw document when indexed from YAML)
+    inner: BTreeMap<String, BTreeMap<u32, (PassportSummary, Option<String>)>>,
 }
 
 impl PassportIndex {
@@ -619,27 +621,54 @@ impl PassportIndex {
     }
 
     pub fn insert(&mut self, summary: PassportSummary) {
-        self.inner.insert(summary.id.clone(), summary);
+        self.inner
+            .entry(summary.id.clone())
+            .or_default()
+            .insert(summary.passport_rev, (summary, None));
     }
 
     /// Parse and index a passport document, retaining its raw YAML for
     /// catalog pins. The summary id must match `metadata.id`.
     pub fn insert_document(&mut self, raw: &str) -> Result<(), String> {
         let summary = PassportSummary::from_passport_yaml(raw)?;
-        self.raw.insert(summary.id.clone(), raw.to_string());
-        self.inner.insert(summary.id.clone(), summary);
+        self.inner
+            .entry(summary.id.clone())
+            .or_default()
+            .insert(summary.passport_rev, (summary, Some(raw.to_string())));
         Ok(())
     }
 
-    /// Raw YAML of a catalog passport (for bundle pins), when known.
+    /// Raw YAML of a catalog passport (for bundle pins) — newest revision.
     pub fn raw_of(&self, id: &str) -> Option<&str> {
-        self.raw.get(id).map(|s| s.as_str())
+        self.newest(id).and_then(|(_, raw)| raw.as_deref())
     }
 
+    /// Raw YAML of a pinned revision, when known.
+    pub fn raw_of_rev(&self, id: &str, rev: u32) -> Option<&str> {
+        self.inner
+            .get(id)
+            .and_then(|revs| revs.get(&rev))
+            .and_then(|(_, raw)| raw.as_deref())
+    }
+
+    /// Newest-revision summary (for unpinned lookups).
     pub fn get(&self, id: &str) -> Option<&PassportSummary> {
-        self.inner.get(id)
+        self.newest(id).map(|(s, _)| s)
     }
 
+    /// Summary of a pinned revision (GR-VER-001).
+    pub fn get_rev(&self, id: &str, rev: u32) -> Option<&PassportSummary> {
+        self.inner
+            .get(id)
+            .and_then(|revs| revs.get(&rev))
+            .map(|(s, _)| s)
+    }
+
+    fn newest(&self, id: &str) -> Option<&(PassportSummary, Option<String>)> {
+        self.inner.get(id).and_then(|revs| revs.values().next_back())
+    }
+
+    /// Number of distinct passport ids.
     pub fn len(&self) -> usize {
         self.inner.len()
     }
@@ -770,6 +799,48 @@ mod tests {
         assert!(idx.get("missing").is_none());
         let collected: PassportIndex = vec![].into_iter().collect();
         assert!(collected.is_empty());
+    }
+
+    #[test]
+    fn multi_rev_index_resolves_the_pinned_rev() {
+        let rev1 = r#"
+apiVersion: catalog.amispec.io/v1
+kind: ComponentPassport
+metadata: { id: pg, publisher: test-org, title: PG, description: Fixture, version: "17.11", passportRev: 1, category: database, archetype: stateful-service }
+workload:
+  engine: k8s-statefulset
+  priorityClass: stateful-db
+  container:
+    image: docker.io/library/postgres:17.11-alpine
+    imageDigest: 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+interfaces:
+  egressDefaultMode: graph-only
+  endpoints: [{ name: sql, protocol: tcp, containerPort: 5432, role: datastore, defaultScope: cluster-private }]
+  provides: []
+  requires: {}
+"#;
+        let rev2 = rev1
+            .replace("17.11", "18.6")
+            .replace("passportRev: 1", "passportRev: 2");
+        let mut idx = PassportIndex::new();
+        idx.insert_document(rev1).unwrap();
+        idx.insert_document(&rev2).unwrap();
+
+        // Unpinned lookup sees the newest revision…
+        assert_eq!(idx.get("test-org/pg").unwrap().passport_rev, 2);
+        assert_eq!(idx.get("test-org/pg").unwrap().version, "18.6");
+        // …while a pinned rev resolves its own document byte-for-byte.
+        assert_eq!(idx.get_rev("test-org/pg", 1).unwrap().version, "17.11");
+        assert!(idx
+            .raw_of_rev("test-org/pg", 1)
+            .unwrap()
+            .contains("17.11-alpine"));
+        assert!(idx.raw_of_rev("test-org/pg", 2).unwrap().contains("18.6"));
+        assert!(
+            idx.raw_of_rev("test-org/pg", 3).is_none(),
+            "an unknown rev must not fall back to another document"
+        );
+        assert_eq!(idx.len(), 1, "both revs belong to one passport id");
     }
 
     #[test]

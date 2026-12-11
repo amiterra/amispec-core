@@ -217,13 +217,13 @@ pub fn build_bundle(
         }
         let summary =
             passports
-                .get(&comp.passport)
+                .get_rev(&comp.passport, comp.passport_rev)
                 .ok_or_else(|| BundleError::MissingCatalogContent {
                     passport: comp.passport.clone(),
                 })?;
         let raw =
             passports
-                .raw_of(&comp.passport)
+                .raw_of_rev(&comp.passport, comp.passport_rev)
                 .ok_or_else(|| BundleError::MissingCatalogContent {
                     passport: comp.passport.clone(),
                 })?;

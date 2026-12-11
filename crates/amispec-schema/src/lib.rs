@@ -602,6 +602,11 @@ pub struct PassportSlots {
     /// Effective software version — explicit `metadata.version` or the
     /// version core of a version-ful image tag (GR-VER-001).
     pub version: Option<String>,
+    /// This document's `metadata.passportRev`.
+    pub rev: u32,
+    /// Effective version per revision across a multi-rev catalog
+    /// (GR-VER-001: a topology pin must match the version of the pinned rev).
+    pub rev_versions: BTreeMap<u32, String>,
     /// Provider-side access declaration per provides slot (GR-CRED-002).
     pub provides_access: BTreeMap<String, AccessDecl>,
     /// Explicit `provides[].version` per slot (defaults to `version`).
@@ -868,6 +873,13 @@ pub fn parse_passport_slots(raw: &str) -> Result<PassportSlots, SchemaError> {
                 .and_then(image_tag)
                 .and_then(tag_version_core)
         });
+    // This document's revision + its effective version (GR-VER-001 pins).
+    slots.rev = vget(&doc, &["metadata", "passportRev"])
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as u32;
+    if let Some(v) = slots.version.clone() {
+        slots.rev_versions.insert(slots.rev, v);
+    }
     // Provider access declaration per provides slot (GR-CRED-002).
     if let Some(provides) = vget(&doc, &["interfaces", "provides"]).and_then(|v| v.as_sequence()) {
         for p in provides {

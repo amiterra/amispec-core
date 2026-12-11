@@ -104,7 +104,7 @@ pub fn resolve_exposures<'a>(
     let mut out = Vec::new();
     for comp in &cluster.components {
         let pin = crate::passport_pin(&comp.passport, &comp.version, comp.passport_rev);
-        let summary = passports.get(&comp.passport);
+        let summary = passports.get_rev(&comp.passport, comp.passport_rev);
         let component_exposure_count: usize = comp
             .expose
             .iter()

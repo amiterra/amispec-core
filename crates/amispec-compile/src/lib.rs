@@ -146,7 +146,7 @@ pub fn compile(
         let mut operator_installs: BTreeMap<String, String> = BTreeMap::new();
         let mut packs_done: BTreeSet<String> = BTreeSet::new();
         for comp in &cluster.components {
-            let Some(ps) = passports.get(&comp.passport) else { continue };
+            let Some(ps) = passports.get_rev(&comp.passport, comp.passport_rev) else { continue };
             let Some(ospec) = &ps.operator_spec else { continue };
             let Some(index) = adapters.as_ref() else {
                 return Err(CompileError::Generic(format!(
@@ -277,7 +277,7 @@ pub fn compile(
 
         for comp in &cluster.components {
             result.component_ids.push(comp.id.clone());
-            let passport = passports.get(&comp.passport);
+            let passport = passports.get_rev(&comp.passport, comp.passport_rev);
             let pin = passport_pin(&comp.passport, &comp.version, comp.passport_rev);
 
             // GR-IMG-001 / GR-VER-004: every component resolves to a real
@@ -351,7 +351,7 @@ pub fn compile(
                 &provider_names,
                 &resolved_image,
                 passports
-                    .get(&comp.passport)
+                    .get_rev(&comp.passport, comp.passport_rev)
                     .and_then(|s| s.image_digest.as_deref()),
                 stateful,
             );
@@ -704,7 +704,7 @@ fn deploy_dialect(
             .components
             .iter()
             .find(|c| c.id == b.to)
-            .and_then(|p| passports.get(&p.passport))
+            .and_then(|p| passports.get_rev(&p.passport, p.passport_rev))
             .and_then(|ps| ps.dialect.clone())
     });
     dialect.unwrap_or_else(|| "postgresql".into())
@@ -1683,7 +1683,7 @@ fn provisioner_jobs(
             .components
             .iter()
             .find(|c| c.id == b.to)
-            .and_then(|c| passports.get(&c.passport))
+            .and_then(|c| passports.get_rev(&c.passport, c.passport_rev))
             .map(|ps| ps.has_provisioner)
             .unwrap_or(false);
         if !provider_declares {
@@ -1747,7 +1747,7 @@ fn migration_jobs(
 ) -> Vec<Value> {
     let mut jobs = Vec::new();
     for comp in &cluster.components {
-        let Some(ps) = passports.get(&comp.passport) else {
+        let Some(ps) = passports.get_rev(&comp.passport, comp.passport_rev) else {
             continue;
         };
         // Only components with a declared pre-deploy expansion produce jobs.
