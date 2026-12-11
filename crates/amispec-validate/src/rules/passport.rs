@@ -120,6 +120,9 @@ pub const IMAGE_ALLOWLIST: &[(&str, Option<&str>)] = &[
     // arbitrator, hello-app) built and imported into fleet nodes by
     // poc/02/scripts/fetch-*-image.sh — no public registry host.
     ("h1", None),
+    // PoC 02 decision (2026-11-20): ProxySQL tier images (the mariadb-galera
+    // adapter's pooler product knowledge) — vendor namespace on docker.io.
+    ("docker.io", Some("proxysql")),
 ];
 
 /// GR-META-005: platform-reserved slugs (never claimable); `amiterra` is
