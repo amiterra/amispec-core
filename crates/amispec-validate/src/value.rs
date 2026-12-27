@@ -70,6 +70,44 @@ pub fn req_str(
     }
 }
 
+/// Required field that is a non-empty string or a non-empty list of non-empty
+/// strings (`expose[].viaBalancer`: one balancer id, or several for HA).
+pub fn req_str_list(
+    parent: &Yaml,
+    key: &str,
+    path: &str,
+    out: &mut Vec<crate::Finding>,
+) -> Option<Vec<String>> {
+    let non_empty = |v: &Yaml| as_str(v).is_some_and(|s| !s.is_empty());
+    let list = match get(parent, key) {
+        Some(v) if non_empty(v) => as_str(v).map(|s| vec![s.to_string()]),
+        Some(v) => v
+            .as_sequence()
+            .filter(|items| !items.is_empty() && items.iter().all(non_empty))
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|i| as_str(i).map(String::from))
+                    .collect()
+            }),
+        None => None,
+    };
+    match list {
+        Some(list) => Some(list),
+        None => {
+            out.push(crate::Finding::error(
+                path,
+                "required",
+                format!(
+                    "`{key}` is required and MUST be a non-empty string or a non-empty \
+                     list of non-empty strings"
+                ),
+            ));
+            None
+        }
+    }
+}
+
 pub fn check_int_range(
     parent: &Yaml,
     key: &str,

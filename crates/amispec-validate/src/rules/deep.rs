@@ -325,7 +325,7 @@ pub fn check_sidecar_extra(side: &Yaml, path: &str, out: &mut Vec<Finding>) {
 /// Check expose entry securityPolicy + gatewayTuning-like fields.
 pub fn check_expose(ex: &Yaml, path: &str, out: &mut Vec<Finding>) {
     req_str(ex, "endpoint", path, out);
-    req_str(ex, "viaBalancer", path, out);
+    req_str_list(ex, "viaBalancer", path, out);
     if let Some(sp) = get(ex, "securityPolicy") {
         check_enum(
             sp,

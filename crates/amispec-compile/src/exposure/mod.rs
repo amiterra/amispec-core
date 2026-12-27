@@ -140,12 +140,29 @@ pub fn resolve_exposures<'a>(
                     })?;
 
                 let backend_port = resolve_port(summary, comp, ex)?;
-                let backend_protocol = summary
-                    .and_then(|s| s.endpoints.iter().find(|e| e.name == ex.endpoint))
+                let endpoint =
+                    summary.and_then(|s| s.endpoints.iter().find(|e| e.name == ex.endpoint));
+                let backend_protocol = endpoint
                     .and_then(|e| e.protocol.clone())
                     .unwrap_or_else(|| "http".into());
 
                 let l7 = balancer.layer == "l7-gateway";
+                // The route kind follows the endpoint contract: an L7 gateway
+                // routes HTTP(S) and gRPC. A TCP/UDP endpoint must not compile
+                // into an HTTPRoute on a TCP port — TLS passthrough by SNI is
+                // not implemented, so it belongs on an l4-balancer (0040 §2.1).
+                if l7 && !matches!(backend_protocol.as_str(), "http" | "https" | "grpc") {
+                    return Err(CompileError::UnsupportedL7Protocol {
+                        component: comp.id.clone(),
+                        endpoint: ex.endpoint.clone(),
+                        protocol: backend_protocol.clone(),
+                        tls: endpoint
+                            .and_then(|e| e.tls_mode.clone())
+                            .map(|m| format!(" (tlsMode `{m}`)"))
+                            .unwrap_or_default(),
+                        lb_id: balancer.id.clone(),
+                    });
+                }
                 let (host, host_source) = if l7 {
                     (Some(effective_host(comp, cluster, ex)), host_source(ex))
                 } else {
@@ -397,7 +414,94 @@ pub fn materialize(
             .push(ex);
     }
 
-    // only materialize referenced balancers (Design Doc 0025 §1.3)
+    // Pass 1 — which LoadBalancer Services sit on which VIP (Design Doc 0040):
+    // every balancer whose `floatingIpRef` is a CIDR and whose provider
+    // allocates from an IP pool joins the group of that CIDR. The group owns
+    // the pool, the sharing key and the single L2 policy; two pools with one
+    // CIDR would be marked `Conflicting` by Cilium.
+    let mut vip_groups: BTreeMap<String, VipGroup<'_>> = BTreeMap::new();
+    for (lb_id, group) in &by_balancer {
+        let lb = cluster
+            .load_balancers
+            .iter()
+            .find(|l| l.id == *lb_id)
+            .expect("resolve_exposures already resolved the balancer");
+        let Some(cidr) = lb.floating_ip_ref.as_deref().filter(|ip| ip.contains('/')) else {
+            continue;
+        };
+        let ctx = MaterializeCtx {
+            cluster,
+            lb,
+            exposures: group.clone(),
+            strategy: tls_strategy(lb, group),
+            provenance,
+            vip: None,
+        };
+        let services = materializer_for(lb)?.vip_services(&ctx);
+        if services.is_empty() {
+            continue;
+        }
+        let entry = vip_groups
+            .entry(cidr.to_string())
+            .or_insert_with(|| VipGroup {
+                info: VipInfo {
+                    name: vip_name(cidr),
+                    cidr: cidr.to_string(),
+                    address: vip_address(cidr),
+                    namespaces: Vec::new(),
+                },
+                balancers: Vec::new(),
+                services: Vec::new(),
+            });
+        entry.balancers.push(lb);
+        entry.services.extend(services);
+    }
+    for group in vip_groups.values_mut() {
+        group.services.sort();
+        group.services.dedup();
+        group.info.namespaces = group
+            .services
+            .iter()
+            .map(|s| s.namespace.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // LB IPAM gives a Service with a conflicting port another address
+        // instead of the VIP (a `/32` pool has none) — fail at compile time.
+        let mut ports: BTreeMap<u16, &VipService> = BTreeMap::new();
+        for svc in &group.services {
+            for port in &svc.ports {
+                if let Some(first) = ports.insert(*port, svc) {
+                    return Err(CompileError::SharedVipPortConflict {
+                        vip: group.info.cidr.clone(),
+                        port: *port,
+                        first: format!("{}/{}", first.namespace, first.name),
+                        second: format!("{}/{}", svc.namespace, svc.name),
+                    });
+                }
+            }
+        }
+        // One VIP, one reachability model: a mixed declaration would announce
+        // only part of the Services of one address.
+        let reach = group.balancers[0].vip_reachability;
+        if group
+            .balancers
+            .iter()
+            .any(|lb| lb.vip_reachability != reach)
+        {
+            return Err(CompileError::SharedVipReachabilityMismatch {
+                vip: group.info.cidr.clone(),
+                balancers: group
+                    .balancers
+                    .iter()
+                    .map(|lb| format!("{}={}", lb.id, reachability_label(lb.vip_reachability)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+    }
+
+    // Pass 2 — materialize every referenced balancer (Design Doc 0025 §1.3).
     let mut helm_flags = HelmActivationFlags::default();
     let mut need_cert_manager = false;
     for (lb_id, group) in &by_balancer {
@@ -417,6 +521,12 @@ pub fn materialize(
             exposures: group.clone(),
             strategy,
             provenance,
+            vip: lb
+                .floating_ip_ref
+                .as_deref()
+                .filter(|ip| ip.contains('/'))
+                .and_then(|cidr| vip_groups.get(cidr))
+                .map(|g| g.info.clone()),
         };
 
         let act = mat.activate(&ctx)?;
@@ -432,24 +542,14 @@ pub fn materialize(
         artifacts.edge_policies.extend(policies.objects);
         artifacts.warnings.extend(policies.warnings);
 
-        // VIP reachability (Design Doc 0025 §3.11): network prerequisites are
-        // DECLARED, never inferred. Absent = `none` (fail-closed) + warning.
-        match lb.vip_reachability {
-            None => artifacts.warnings.push(format!(
-                "balancer `{}`: vipReachability is not declared — no VIP \
-                 announcements are compiled (fail-closed). Declare \
-                 `vipReachability: l2-announce` for LAN/ARP reachability or \
-                 `vipReachability: bgp` for routed VIPs",
-                lb.id
-            )),
-            Some(amispec_schema::VipReachability::None) => {}
-            Some(amispec_schema::VipReachability::Bgp) => artifacts.warnings.push(format!(
-                "balancer `{}`: vipReachability `bgp` is a Day-2 network \
-                 prerequisite — configure BGP peering for the VIP yourself; \
-                 the compiler emits no announcement policy",
-                lb.id
-            )),
-            Some(amispec_schema::VipReachability::L2Announce) => {
+        // VIP reachability of a balancer outside a pool-backed VIP group
+        // (Design Doc 0025 §3.11): network prerequisites are DECLARED, never
+        // inferred. Absent = `none` (fail-closed) + warning.
+        if ctx.vip.is_none() {
+            if let Some(w) = reachability_warning(lb) {
+                artifacts.warnings.push(w);
+            }
+            if lb.vip_reachability == Some(amispec_schema::VipReachability::L2Announce) {
                 if lb.upstream_edge.is_some() {
                     return Err(CompileError::VipReachabilityConflict {
                         lb_id: lb.id.clone(),
@@ -480,6 +580,47 @@ pub fn materialize(
                     lb.id
                 ));
             }
+        }
+    }
+
+    // Pass 3 — one pool and at most one L2 policy per VIP.
+    for group in vip_groups.values() {
+        artifacts
+            .activation
+            .push(vip_pool(&group.info, &group.services, cluster, provenance));
+        for lb in &group.balancers {
+            if let Some(w) = reachability_warning(lb) {
+                artifacts.warnings.push(w);
+            }
+        }
+        if group.balancers[0].vip_reachability == Some(amispec_schema::VipReachability::L2Announce)
+        {
+            for lb in &group.balancers {
+                if lb.upstream_edge.is_some() {
+                    return Err(CompileError::VipReachabilityConflict {
+                        lb_id: lb.id.clone(),
+                    });
+                }
+            }
+            // A lease is created per selected Service: select exactly one
+            // (sorted first — deterministic) or several nodes would announce
+            // the same address.
+            let svc = &group.services[0];
+            artifacts
+                .activation
+                .push(vip_l2_policy(&group.info, svc, cluster, provenance));
+            helm_flags.l2_announcements = true;
+            artifacts.warnings.push(format!(
+                "VIP `{}` is reachable via L2 ARP announcements — one active node \
+                 per VIP, failover ~10-20s (lease 15/5/2s); policy `{}` announces \
+                 it through `{}/{}`, one of the {} Services on this VIP; for many \
+                 VIPs or routed networks prefer `vipReachability: bgp`",
+                group.info.cidr,
+                group.info.name,
+                svc.namespace,
+                svc.name,
+                group.services.len()
+            ));
         }
     }
 
@@ -540,7 +681,7 @@ pub struct HelmActivationFlags {
 
 impl HelmActivationFlags {
     pub fn any(&self) -> bool {
-        self.envoy || self.gateway_api || self.ingress_controller
+        self.envoy || self.gateway_api || self.ingress_controller || self.l2_announcements
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -578,6 +719,99 @@ const GATEWAY_KINDS: &[&str] = &[
     "CustomResourceDefinition",
 ];
 
+/// One LoadBalancer Service that takes its address from Cilium LB IPAM.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VipService {
+    pub namespace: String,
+    pub name: String,
+    /// Ports the Service publishes on the VIP (conflict detection).
+    pub ports: Vec<u16>,
+}
+
+/// The shared VIP a balancer's LoadBalancer Services sit on (Design Doc 0040):
+/// one pool, one sharing group and at most one L2 policy per CIDR
+/// `floatingIpRef`.
+#[derive(Debug, Clone)]
+pub struct VipInfo {
+    /// Deterministic object and sharing-key name derived from the CIDR.
+    pub name: String,
+    pub cidr: String,
+    /// The single address of a `/32` / `/128` block, requested explicitly.
+    pub address: Option<String>,
+    /// Every namespace that has a Service on this VIP (sorted, unique).
+    pub namespaces: Vec<String>,
+}
+
+impl VipInfo {
+    /// Namespaces of the *other* Services on the VIP; empty when they all
+    /// live in one namespace (cross-namespace sharing then needs no opt-in).
+    pub fn peer_namespaces(&self, own: &str) -> Vec<String> {
+        self.namespaces
+            .iter()
+            .filter(|ns| ns.as_str() != own)
+            .cloned()
+            .collect()
+    }
+
+    /// LB IPAM annotations that put a Service into the VIP's sharing group.
+    /// Cross-namespace sharing is off by default in Cilium and must be
+    /// declared on every Service, with the trusted namespaces named
+    /// explicitly (never `*`).
+    pub fn sharing_group_annotations(&self, own_namespace: &str) -> Map<String, Value> {
+        let mut ann = Map::new();
+        ann.insert("lbipam.cilium.io/sharing-key".into(), json!(self.name));
+        let peers = self.peer_namespaces(own_namespace);
+        if !peers.is_empty() {
+            ann.insert(
+                "lbipam.cilium.io/sharing-cross-namespace".into(),
+                json!(peers.join(",")),
+            );
+        }
+        ann
+    }
+
+    /// Sharing group plus the explicit address request: a single-address VIP
+    /// then does not depend on allocation order or on a Service being
+    /// recreated (LB IPAM gives a released address to whoever asks next).
+    pub fn sharing_annotations(&self, own_namespace: &str) -> Map<String, Value> {
+        let mut ann = self.sharing_group_annotations(own_namespace);
+        if let Some(addr) = &self.address {
+            ann.insert("lbipam.cilium.io/ips".into(), json!(addr));
+        }
+        ann
+    }
+}
+
+/// Object and sharing-key name of a VIP CIDR: `65.108.237.150/32` →
+/// `vip-65-108-237-150-32` (DNS-1123 label, deterministic).
+pub fn vip_name(cidr: &str) -> String {
+    let mut name = String::from("vip-");
+    for c in cidr.chars() {
+        if c.is_ascii_alphanumeric() {
+            name.push(c.to_ascii_lowercase());
+        } else {
+            name.push('-');
+        }
+    }
+    name
+}
+
+/// The address of a single-address block (`/32`, `/128`), else `None`.
+pub fn vip_address(cidr: &str) -> Option<String> {
+    let (addr, prefix) = cidr.split_once('/')?;
+    let ip: std::net::IpAddr = addr.parse().ok()?;
+    let bits: u8 = prefix.parse().ok()?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    (bits == max).then(|| ip.to_string())
+}
+
+/// Balancers and LB IPAM Services that share one VIP CIDR.
+struct VipGroup<'a> {
+    info: VipInfo,
+    balancers: Vec<&'a LoadBalancer>,
+    services: Vec<VipService>,
+}
+
 /// Context handed to [`BalancerMaterializer`] methods.
 pub struct MaterializeCtx<'a> {
     pub cluster: &'a Cluster,
@@ -585,6 +819,9 @@ pub struct MaterializeCtx<'a> {
     pub exposures: Vec<&'a ResolvedExposure<'a>>,
     pub strategy: TlsStrategy,
     pub provenance: bool,
+    /// Set when the balancer's `floatingIpRef` is a CIDR whose pool is shared
+    /// with every other balancer on the same VIP.
+    pub vip: Option<VipInfo>,
 }
 
 impl MaterializeCtx<'_> {
@@ -730,6 +967,105 @@ fn l2_announcement_policy(
     })
 }
 
+/// `vipReachability` as written in the topology (`None` = not declared).
+fn reachability_label(vr: Option<amispec_schema::VipReachability>) -> &'static str {
+    match vr {
+        Some(amispec_schema::VipReachability::L2Announce) => "l2-announce",
+        Some(amispec_schema::VipReachability::Bgp) => "bgp",
+        Some(amispec_schema::VipReachability::None) => "none",
+        None => "undeclared",
+    }
+}
+
+/// Warning for a reachability declaration that compiles no announcement.
+fn reachability_warning(lb: &LoadBalancer) -> Option<String> {
+    match lb.vip_reachability {
+        None => Some(format!(
+            "balancer `{}`: vipReachability is not declared — no VIP \
+             announcements are compiled (fail-closed). Declare \
+             `vipReachability: l2-announce` for LAN/ARP reachability or \
+             `vipReachability: bgp` for routed VIPs",
+            lb.id
+        )),
+        Some(amispec_schema::VipReachability::Bgp) => Some(format!(
+            "balancer `{}`: vipReachability `bgp` is a Day-2 network \
+             prerequisite — configure BGP peering for the VIP yourself; \
+             the compiler emits no announcement policy",
+            lb.id
+        )),
+        Some(amispec_schema::VipReachability::None)
+        | Some(amispec_schema::VipReachability::L2Announce) => None,
+    }
+}
+
+/// The cluster-level `CiliumLoadBalancerIPPool` of one VIP (Design Doc 0040).
+/// The block comes from the CIDR `floatingIpRef`; the selector names exactly
+/// the Services that share the address. Cilium matches
+/// `io.kubernetes.service.name` / `.namespace` against Service metadata (not
+/// labels), so both lists are explicit — a label selector would also match a
+/// Service that merely carries the label.
+fn vip_pool(vip: &VipInfo, services: &[VipService], cluster: &Cluster, provenance: bool) -> Value {
+    let mut labels = exposure_labels(&cluster.id, STAGE_OPS, provenance);
+    labels.insert(LABEL_EXPOSURE.into(), json!("true"));
+    labels.insert(LABEL_VIP.into(), json!(vip.name));
+    let mut annotations = Map::new();
+    if provenance {
+        annotations.insert(LABEL_FLOATING_IP_REF.into(), json!(vip.cidr));
+    }
+    json!({
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumLoadBalancerIPPool",
+        "metadata": {
+            "name": vip.name,
+            "labels": Value::Object(labels),
+            "annotations": Value::Object(annotations),
+        },
+        "spec": {
+            "blocks": [{ "cidr": vip.cidr }],
+            "serviceSelector": {
+                "matchExpressions": [
+                    {
+                        "key": "io.kubernetes.service.name",
+                        "operator": "In",
+                        "values": services.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                    },
+                    {
+                        "key": "io.kubernetes.service.namespace",
+                        "operator": "In",
+                        "values": vip.namespaces.iter().map(String::as_str).collect::<Vec<_>>(),
+                    },
+                ]
+            }
+        }
+    })
+}
+
+/// The single `CiliumL2AnnouncementPolicy` of one VIP: it selects exactly one
+/// Service, because a lease is created per selected Service and two leases
+/// would let two nodes answer ARP for the same address.
+fn vip_l2_policy(vip: &VipInfo, svc: &VipService, cluster: &Cluster, provenance: bool) -> Value {
+    let mut labels = exposure_labels(&cluster.id, STAGE_OPS, provenance);
+    labels.insert(LABEL_EXPOSURE.into(), json!("true"));
+    labels.insert(LABEL_VIP.into(), json!(vip.name));
+    json!({
+        "apiVersion": "cilium.io/v2alpha1",
+        "kind": "CiliumL2AnnouncementPolicy",
+        "metadata": {
+            "name": format!("{}-l2", vip.name),
+            "labels": Value::Object(labels),
+        },
+        "spec": {
+            "loadBalancerIPs": true,
+            "serviceSelector": {
+                "matchLabels": {
+                    "io.kubernetes.service.name": svc.name,
+                    "io.kubernetes.service.namespace": svc.namespace,
+                }
+            }
+        }
+    })
+}
+
 /// One HelmChartConfig merging Cilium L7 activation flags into the `cilium`
 /// HelmChart created by `ami init` (k3s helm-controller merge, Design Doc
 /// 0025 §1.7).
@@ -747,7 +1083,11 @@ pub fn activation_values_content(flags: &HelmActivationFlags) -> String {
     // cilium-operator and only read their config at startup — without a
     // rollout the merge is invisible and Gateways stay unprogrammed.
     let mut values = String::new();
-    values.push_str("envoy:\n  enabled: true\n");
+    // Only an L7 balancer needs Envoy; an L4-only cluster with L2
+    // announcements must not start it.
+    if flags.envoy {
+        values.push_str("envoy:\n  enabled: true\n");
+    }
     values.push_str("rollOutCiliumPods: true\n");
     values.push_str(
         "operator:\n  replicas: 1\n  tolerations:\n    - operator: Exists\n  image:\n    useDigest: false\n    digest: \"\"\n  rollOutPods: true\n",
@@ -827,13 +1167,11 @@ pub fn lb_annotations(
     if let Some(h3) = lb.http3_quic {
         ann.insert(LABEL_HTTP3_QUIC.into(), json!(h3.to_string()));
     }
-    if let Some(vr) = lb.vip_reachability {
-        let s = match vr {
-            amispec_schema::VipReachability::L2Announce => "l2-announce",
-            amispec_schema::VipReachability::Bgp => "bgp",
-            amispec_schema::VipReachability::None => "none",
-        };
-        ann.insert(LABEL_VIP_REACHABILITY.into(), json!(s));
+    if lb.vip_reachability.is_some() {
+        ann.insert(
+            LABEL_VIP_REACHABILITY.into(),
+            json!(reachability_label(lb.vip_reachability)),
+        );
     }
     ann
 }
@@ -966,7 +1304,14 @@ pub fn cert_manager_chain(cluster: &Cluster, provenance: bool) -> Vec<Value> {
                         },
                     },
                 },
-                "values": { "installCRDs": true },
+                // The Gateway API HTTP-01 solver is opt-in in cert-manager (1.15+):
+            // without it the `gatewayHTTPRoute` solver of the compiled
+            // ClusterIssuer cannot create its challenge route and no
+            // certificate is ever issued.
+            "values": {
+                "installCRDs": true,
+                "config": { "gatewayAPI": { "enabled": true } },
+            },
             },
         }),
     ]
@@ -1221,5 +1566,63 @@ mod tests {
         assert_eq!(l4::l4_service_name("channel", "zenoh", 1), "channel");
         assert_eq!(l4::l4_service_name("channel", "zenoh", 2), "channel-zenoh");
         assert_eq!(l4::l4_service_name("channel", "api", 2), "channel-api");
+    }
+
+    #[test]
+    fn vip_name_and_single_address() {
+        assert_eq!(vip_name("65.108.237.150/32"), "vip-65-108-237-150-32");
+        assert_eq!(vip_name("10.0.0.0/24"), "vip-10-0-0-0-24");
+        assert_eq!(
+            vip_address("65.108.237.150/32").as_deref(),
+            Some("65.108.237.150")
+        );
+        assert_eq!(
+            vip_address("2a01:db8::1/128").as_deref(),
+            Some("2a01:db8::1")
+        );
+        assert_eq!(vip_address("10.0.0.0/24"), None);
+        assert_eq!(vip_address("fip-01"), None);
+    }
+
+    #[test]
+    fn sharing_annotations_name_the_peer_namespaces() {
+        let vip = VipInfo {
+            name: "vip-1".into(),
+            cidr: "65.108.237.150/32".into(),
+            address: Some("65.108.237.150".into()),
+            namespaces: vec!["dmz".into(), "flux-system".into()],
+        };
+        let l4 = vip.sharing_annotations("dmz");
+        assert_eq!(
+            l4.get("lbipam.cilium.io/ips").and_then(Value::as_str),
+            Some("65.108.237.150")
+        );
+        assert_eq!(
+            l4.get("lbipam.cilium.io/sharing-key")
+                .and_then(Value::as_str),
+            Some("vip-1")
+        );
+        assert_eq!(
+            l4.get("lbipam.cilium.io/sharing-cross-namespace")
+                .and_then(Value::as_str),
+            Some("flux-system")
+        );
+        let gateway = vip.sharing_group_annotations("flux-system");
+        assert!(!gateway.contains_key("lbipam.cilium.io/ips"));
+        assert_eq!(
+            gateway
+                .get("lbipam.cilium.io/sharing-cross-namespace")
+                .and_then(Value::as_str),
+            Some("dmz")
+        );
+        let single = VipInfo {
+            namespaces: vec!["dmz".into()],
+            ..vip
+        };
+        assert!(
+            !single
+                .sharing_annotations("dmz")
+                .contains_key("lbipam.cilium.io/sharing-cross-namespace")
+        );
     }
 }

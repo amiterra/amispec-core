@@ -279,6 +279,7 @@ fn sidecar_pre_stop_only_for_standard_container() {
             name: "web".into(),
             container_port: 8080,
             protocol: Some("http".into()),
+            tls_mode: None,
             path: None,
             default_scope: None,
             default_subdomain: None,

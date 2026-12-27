@@ -90,7 +90,7 @@ pub fn decompile(docs: &[Value]) -> DecompileReport {
                     cb.nodes.insert(node.id.clone(), node);
                 }
             }
-            "GatewayClass" | "Gateway" | "CiliumLoadBalancerIPPool" => {
+            "GatewayClass" | "Gateway" => {
                 let cb = clusters.entry(cluster_id).or_default();
                 if let Some(lb) = lb_from_provenance(doc) {
                     insert_lb(&mut cb.load_balancers, lb);
@@ -453,8 +453,9 @@ fn push_expose(comp: &mut ComponentInstance, ex: Expose) {
 }
 
 /// Restore a `LoadBalancer` from provenance labels/annotations (Design Doc
-/// 0025 §2.2). Sources: GatewayClass/Gateway (l7), CiliumLoadBalancerIPPool
-/// and L4 Services (l4), trust-border ConfigMaps (edge-proxy).
+/// 0025 §2.2). Sources: GatewayClass/Gateway (l7), L4 Services (l4),
+/// trust-border ConfigMaps (edge-proxy). IP pools are cluster-level VIP
+/// objects (Design Doc 0040) and carry no balancer facts.
 ///
 /// Fields not present in this document stay empty — balancer facts are split
 /// across several objects (pool activation + route Service) and merged by

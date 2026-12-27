@@ -50,6 +50,8 @@ pub const LABEL_PROXY_PROTOCOL_V2: &str = "amispec.io/proxy-protocol-v2";
 pub const LABEL_HTTP3_QUIC: &str = "amispec.io/http3-quic";
 /// `loadBalancers[].vipReachability` (l2-announce | bgp | none).
 pub const LABEL_VIP_REACHABILITY: &str = "amispec.io/vip-reachability";
+/// Shared VIP group (Design Doc 0040): name of the pool, sharing key and L2 policy.
+pub const LABEL_VIP: &str = "amispec.io/vip";
 /// `expose[].endpoint` (passport endpoint contract name).
 pub const LABEL_ENDPOINT: &str = "amispec.io/endpoint";
 /// `expose[].viaBalancer`.

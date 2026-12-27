@@ -34,7 +34,7 @@ pub(crate) fn validate(
         DocumentKind::ComponentPassport => passport::check(root, &mut findings),
         DocumentKind::TopologyBlueprint => {
             topology::check(root, &mut findings);
-            exposure::check(root, &mut findings);
+            exposure::check(root, catalog, &mut findings);
             if let Some(catalog) = catalog {
                 requires::check(root, catalog, &mut findings);
             }

@@ -546,6 +546,10 @@ pub struct PassportEndpoint {
     pub container_port: u16,
     #[serde(default)]
     pub protocol: Option<String>,
+    /// TLS mode the backend terminates (`none`, `self-signed-upstream`, …):
+    /// part of the contract the route kind is derived from (Design Doc 0040).
+    #[serde(default, rename = "tlsMode")]
+    pub tls_mode: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default, rename = "defaultScope")]
@@ -599,6 +603,9 @@ pub fn parse_passport_endpoints(raw: &str) -> Result<Vec<PassportEndpoint>, Sche
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PassportSlots {
     pub id: String,
+    /// Inbound endpoint contracts (`interfaces.endpoints[]`) — the route kind
+    /// of an `expose[]` entry is derived from them (Design Doc 0040).
+    pub endpoints: Vec<PassportEndpoint>,
     /// Outgoing slots: slot name → capability.
     pub provides: BTreeMap<String, String>,
     /// Incoming requirements: slot name → capability.
@@ -857,6 +864,7 @@ pub fn parse_passport_slots(raw: &str) -> Result<PassportSlots, SchemaError> {
         ..Default::default()
     };
     if let Some(ifaces) = view.interfaces {
+        slots.endpoints = ifaces.endpoints;
         for p in ifaces.provides {
             slots.provides.insert(p.slot, p.capability);
         }

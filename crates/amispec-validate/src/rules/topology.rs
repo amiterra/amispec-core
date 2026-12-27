@@ -595,7 +595,7 @@ pub fn check(root: &Map, out: &mut Vec<Finding>) {
                 for (ei, ex) in expose.iter().enumerate() {
                     let epath = format!("{ppath}.expose[{ei}]");
                     req_str(ex, "endpoint", &epath, out);
-                    req_str(ex, "viaBalancer", &epath, out);
+                    req_str_list(ex, "viaBalancer", &epath, out);
                     req_enum(ex, "scope", &epath, EXPOSE_SCOPES, out, "expose-scope-enum");
                 }
             }

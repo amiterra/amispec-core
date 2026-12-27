@@ -5,7 +5,7 @@
 //! changes. Unknown providers fail fast (`provider not implemented`), never a
 //! silent stub.
 
-use super::{Activation, MaterializeCtx};
+use super::{Activation, MaterializeCtx, VipService};
 use crate::CompileError;
 use crate::exposure::cilium_envoy::CiliumEnvoy;
 use crate::exposure::cilium_ingress::CiliumIngress;
@@ -41,6 +41,13 @@ pub trait BalancerMaterializer {
 
     /// Provider-level fail-fast checks on the balancer declaration.
     fn validate(&self, lb: &LoadBalancer) -> Result<(), CompileError>;
+
+    /// LoadBalancer Services this balancer creates on its VIP (Cilium LB
+    /// IPAM), with the ports they publish there. Empty for providers that do
+    /// not allocate their addresses from an IP pool.
+    fn vip_services(&self, _ctx: &MaterializeCtx<'_>) -> Vec<VipService> {
+        Vec::new()
+    }
 }
 
 /// Registry lookup by `(layer, provider)`.

@@ -9,6 +9,8 @@
 use super::deep::LB_TLS;
 use crate::report::Finding;
 use crate::value::*;
+use amispec_schema::PassportSlots;
+use std::collections::BTreeMap;
 
 /// Recommended provider dictionary. The schema keeps `provider` an open
 /// string (new providers are registry entries, not schema changes), so this
@@ -63,8 +65,27 @@ fn is_http_expose(ex: &Yaml) -> bool {
         || get(ex, "securityPolicy").is_some()
 }
 
-/// Run all exposure rules over a parsed TopologyBlueprint root.
-pub fn check(root: &Map, out: &mut Vec<Finding>) {
+/// `expose[].viaBalancer` as declared: one id, or several (HA behind several
+/// L7 edges). Empty when the field is missing or malformed — the structural
+/// rules report it.
+fn via_ids(ex: &Yaml) -> Vec<&str> {
+    match get(ex, "viaBalancer") {
+        Some(v) if as_str(v).is_some() => as_str(v).into_iter().collect(),
+        Some(v) => v
+            .as_sequence()
+            .map(|items| items.iter().filter_map(as_str).collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+/// Run all exposure rules over a parsed TopologyBlueprint root. With a
+/// passport catalog the route kind is checked against the endpoint contract.
+pub fn check(
+    root: &Map,
+    catalog: Option<&BTreeMap<String, PassportSlots>>,
+    out: &mut Vec<Finding>,
+) {
     let Some(clusters) = root.get("clusters").and_then(as_seq) else {
         return;
     };
@@ -159,7 +180,7 @@ pub fn check(root: &Map, out: &mut Vec<Finding>) {
         let mut referenced: Vec<&str> = Vec::new();
         for comp in comps {
             for ex in comp.get("expose").and_then(as_seq).unwrap_or(&empty_list) {
-                if let Some(via) = opt_str(ex, "viaBalancer") {
+                for via in via_ids(ex) {
                     if !referenced.contains(&via) {
                         referenced.push(via);
                     }
@@ -188,6 +209,7 @@ pub fn check(root: &Map, out: &mut Vec<Finding>) {
 
         // host/path uniqueness needs every exposure of the cluster first
         struct RouteKey {
+            lb: String,
             host: String,
             path: String,
             location: String,
@@ -214,9 +236,10 @@ pub fn check(root: &Map, out: &mut Vec<Finding>) {
             };
             for (ei, ex) in expose.iter().enumerate() {
                 let epath = format!("{ppath}.expose[{ei}]");
-                let Some(via) = opt_str(ex, "viaBalancer") else {
-                    continue; // missing field reported by structural rules
-                };
+                let via_ids = via_ids(ex);
+                if via_ids.is_empty() {
+                    continue; // missing / malformed field reported by structural rules
+                }
 
                 // (component, endpoint) must stay unique — route object names
                 // are `<component>-<endpoint>` (Design Doc 0025 §2.4).
@@ -240,70 +263,138 @@ pub fn check(root: &Map, out: &mut Vec<Finding>) {
                     }
                 }
 
-                // 1. viaBalancer resolution
-                let Some((_, layer, _, _)) = lb_by_id(via) else {
-                    out.push(Finding::error(
-                        format!("{epath}.viaBalancer"),
-                        "expose-via-balancer",
-                        format!("viaBalancer `{via}` is not a loadBalancers[].id of this cluster"),
-                    ));
-                    continue;
-                };
+                let scope = opt_str(ex, "scope").unwrap_or_default();
+                let passport = opt_str(comp, "passport").unwrap_or_default();
+                let endpoint = opt_str(ex, "endpoint").and_then(|name| {
+                    catalog
+                        .and_then(|c| c.get(passport))
+                        .and_then(|slots| slots.endpoints.iter().find(|e| e.name == name))
+                });
+                let mut host_override_reported = false;
 
-                // 2. (layer, provider) compatibility of the exposure
-                let http = is_http_expose(ex);
-                match layer.as_str() {
-                    "l7-gateway" => {
-                        if l7_balancers_used.iter().all(|b| b != via) {
-                            l7_balancers_used.push(via.to_string());
-                        }
+                for via in &via_ids {
+                    // 1. viaBalancer resolution
+                    let Some((_, layer, _, _)) = lb_by_id(via) else {
+                        out.push(Finding::error(
+                            format!("{epath}.viaBalancer"),
+                            "expose-via-balancer",
+                            format!(
+                                "viaBalancer `{via}` is not a loadBalancers[].id of this cluster"
+                            ),
+                        ));
+                        continue;
+                    };
+
+                    // 1a. multi-via is an L7 HA story (one L4 Service per edge)
+                    if via_ids.len() > 1 && layer.as_str() != "l7-gateway" {
+                        out.push(Finding::error(
+                            format!("{epath}.viaBalancer"),
+                            "expose-multi-via-l4",
+                            format!(
+                                "viaBalancer lists {} ids, but `{via}` is a {layer} — multi-via \
+                                 is only supported for l7-gateway balancers (one L4 Service per edge)",
+                                via_ids.len()
+                            ),
+                        ));
                     }
-                    "l4-balancer" => {
-                        if http {
+
+                    // 2. (layer, provider) compatibility of the exposure
+                    let http = is_http_expose(ex);
+                    match layer.as_str() {
+                        "l7-gateway" => {
+                            if l7_balancers_used.iter().all(|b| b.as_str() != *via) {
+                                l7_balancers_used.push(via.to_string());
+                            }
+                            // The route kind comes from the endpoint contract: an
+                            // L7 gateway routes HTTP(S) and gRPC. A TCP/UDP
+                            // endpoint would need TLS passthrough by SNI, which
+                            // is not implemented (Design Doc 0040 §2.1).
+                            if let Some(ep) = endpoint {
+                                let protocol = ep.protocol.as_deref().unwrap_or("http");
+                                if !matches!(protocol, "http" | "https" | "grpc") {
+                                    let tls = ep
+                                        .tls_mode
+                                        .as_deref()
+                                        .map(|m| format!(" (tlsMode `{m}`)"))
+                                        .unwrap_or_default();
+                                    out.push(Finding::error(
+                                        format!("{epath}.viaBalancer"),
+                                        "expose-l7-protocol",
+                                        format!(
+                                            "endpoint `{}` of passport `{passport}` has protocol \
+                                             `{protocol}`{tls} — l7-gateway `{via}` routes HTTP(S) \
+                                             and gRPC only; expose it through an l4-balancer (TLS \
+                                             passthrough by SNI is not implemented — Design Doc 0040 §2.1)",
+                                            ep.name
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        "l4-balancer" => {
+                            if http {
+                                out.push(Finding::error(
+                                    format!("{epath}.viaBalancer"),
+                                    "expose-layer",
+                                    format!(
+                                        "HTTP expose (hostname/subdomain/pathPrefix/securityPolicy) \
+                                         cannot reference l4-balancer `{via}`"
+                                    ),
+                                ));
+                            }
+                        }
+                        "edge-proxy" => {
                             out.push(Finding::error(
                                 format!("{epath}.viaBalancer"),
                                 "expose-layer",
                                 format!(
-                                    "HTTP expose (hostname/subdomain/pathPrefix/securityPolicy) \
-                                     cannot reference l4-balancer `{via}`"
+                                    "edge-proxy `{via}` does not accept expose[] directly; \
+                                     chain it via upstreamEdge of an l7-gateway balancer"
                                 ),
                             ));
                         }
+                        _ => {}
                     }
-                    "edge-proxy" => {
-                        out.push(Finding::error(
-                            format!("{epath}.viaBalancer"),
-                            "expose-layer",
-                            format!(
-                                "edge-proxy `{via}` does not accept expose[] directly; \
-                                 chain it via upstreamEdge of an l7-gateway balancer"
-                            ),
-                        ));
+
+                    if layer == "l7-gateway" {
+                        let host = effective_host(&comp_id, &domain, ex);
+                        let path = effective_path(ex);
+                        routes.push(RouteKey {
+                            lb: via.to_string(),
+                            host,
+                            path,
+                            location: epath.clone(),
+                        });
+
+                        // hostname + subdomain both set
+                        if !host_override_reported
+                            && get(ex, "hostname").is_some()
+                            && get(ex, "subdomain").is_some()
+                        {
+                            host_override_reported = true;
+                            out.push(Finding::warning(
+                                epath.clone(),
+                                "expose-host-override",
+                                "both hostname and subdomain set; hostname takes precedence",
+                            ));
+                        }
                     }
-                    _ => {}
-                }
 
-                if layer == "l7-gateway" {
-                    let host = effective_host(&comp_id, &domain, ex);
-                    let path = effective_path(ex);
-                    routes.push(RouteKey {
-                        host,
-                        path,
-                        location: epath.clone(),
-                    });
-
-                    // hostname + subdomain both set
-                    if get(ex, "hostname").is_some() && get(ex, "subdomain").is_some() {
-                        out.push(Finding::warning(
-                            epath.clone(),
-                            "expose-host-override",
-                            "both hostname and subdomain set; hostname takes precedence",
-                        ));
+                    // TLS prerequisite: protected edge without TLS
+                    if scope == "protected" {
+                        let tls = lb_tls(cluster, via);
+                        if tls.as_deref() == Some("none") || tls.is_none() {
+                            out.push(Finding::warning(
+                                epath.clone(),
+                                "expose-protected-no-tls",
+                                "scope `protected` behind tls: none — open edge without TLS \
+                                 (acceptable for *.localhost / lab domains)",
+                            ));
+                        }
                     }
                 }
 
                 // 3. scope / authentication policy
-                let scope = opt_str(ex, "scope").unwrap_or_default();
                 let sp = get(ex, "securityPolicy");
                 let client_auth = sp.and_then(|s| opt_str(s, "clientAuth")).unwrap_or("none");
                 let allow_anonymous = sp
@@ -341,34 +432,24 @@ pub fn check(root: &Map, out: &mut Vec<Finding>) {
                         ));
                     }
                 }
-
-                // TLS prerequisite: protected edge without TLS
-                if scope == "protected" {
-                    if let Some((_, _, _, _)) = lb_by_id(via) {
-                        let tls = lb_tls(cluster, via);
-                        if tls.as_deref() == Some("none") || tls.is_none() {
-                            out.push(Finding::warning(
-                                epath.clone(),
-                                "expose-protected-no-tls",
-                                "scope `protected` behind tls: none — open edge without TLS \
-                                 (acceptable for *.localhost / lab domains)",
-                            ));
-                        }
-                    }
-                }
             }
         }
 
-        // 5. duplicate (host, path) across the cluster
+        // 5. duplicate (balancer, host, path): one host may be served by several
+        // balancers (HA edges, multi-via) — a conflict exists only inside one
+        // balancer (Design Doc 0040 §3).
         for i in 0..routes.len() {
             for j in (i + 1)..routes.len() {
-                if routes[i].host == routes[j].host && routes[i].path == routes[j].path {
+                if routes[i].lb == routes[j].lb
+                    && routes[i].host == routes[j].host
+                    && routes[i].path == routes[j].path
+                {
                     out.push(Finding::error(
                         routes[j].location.clone(),
                         "expose-duplicate-host-path",
                         format!(
-                            "duplicate (host `{}`, path `{}`) — also declared at {}",
-                            routes[i].host, routes[i].path, routes[i].location
+                            "duplicate (balancer `{}`, host `{}`, path `{}`) — also declared at {}",
+                            routes[i].lb, routes[i].host, routes[i].path, routes[i].location
                         ),
                     ));
                 }
@@ -814,5 +895,117 @@ clusters:
             "{:?}",
             r.findings
         );
+    }
+
+    /// Two L7 edges and one L4 balancer; the expose uses a `viaBalancer` list.
+    const L7_PAIR: &str = r#"    loadBalancers:
+      - { id: l7a, layer: l7-gateway, provider: cilium-envoy }
+      - { id: l7b, layer: l7-gateway, provider: cilium-envoy }
+      - { id: l4, layer: l4-balancer, provider: cilium-l4-bgp }
+    components:
+      - id: web
+        passport: test-org/stateless-app
+        version: "1.0.0"
+        passportRev: 1
+        topology: { mode: standalone }
+        resources: { cpuCores: 1, memoryMb: 256 }
+        expose:
+          - { endpoint: web, viaBalancer: [l7a, l7b], scope: public, hostname: app.example.io }
+    bindings: []
+"#;
+
+    #[test]
+    fn accepts_a_via_balancer_list_on_l7_edges() {
+        let r = report(&with(L7_PAIR));
+        for rule in [
+            "required",
+            "expose-via-balancer",
+            "expose-multi-via-l4",
+            "expose-duplicate-host-path",
+        ] {
+            assert!(
+                !r.findings.iter().any(|f| f.rule == rule),
+                "unexpected `{rule}`: {:?}",
+                r.findings
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_multi_via_on_an_l4_balancer() {
+        let yaml = with(&L7_PAIR.replace("viaBalancer: [l7a, l7b]", "viaBalancer: [l7a, l4]"));
+        assert_rule(&yaml, "expose-multi-via-l4", true);
+    }
+
+    #[test]
+    fn host_path_uniqueness_is_per_balancer() {
+        let one_line = "          - { endpoint: web, viaBalancer: [l7a, l7b], scope: public, hostname: app.example.io }\n";
+        // The same host and path on two balancers is HA, not a conflict.
+        let two = with(&L7_PAIR.replace(
+            one_line,
+            "          - { endpoint: web, viaBalancer: l7a, scope: public, hostname: app.example.io }\n          - { endpoint: admin, viaBalancer: l7b, scope: public, hostname: app.example.io }\n",
+        ));
+        assert_rule(&two, "expose-duplicate-host-path", false);
+        // Inside one balancer it is a conflict.
+        let one = with(&L7_PAIR.replace(
+            one_line,
+            "          - { endpoint: web, viaBalancer: l7a, scope: public, hostname: app.example.io }\n          - { endpoint: admin, viaBalancer: l7a, scope: public, hostname: app.example.io }\n",
+        ));
+        assert_rule(&one, "expose-duplicate-host-path", true);
+    }
+
+    #[test]
+    fn l7_gateway_rejects_a_tcp_endpoint() {
+        let passport = r#"
+apiVersion: catalog.amispec.io/v1
+kind: ComponentPassport
+metadata: { id: channel-server, publisher: test-org, title: Channel, description: fixture, version: "1.0.0", passportRev: 1, category: gateway, archetype: stateful-service }
+workload:
+  engine: k8s-deployment
+  priorityClass: system-critical
+  container:
+    image: ghcr.io/test-org/channel:1.0.0
+    imageDigest: 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+interfaces:
+  egressDefaultMode: graph-only
+  endpoints:
+    - { name: zenoh, protocol: tcp, tlsMode: self-signed-upstream, containerPort: 17447, role: event-stream, defaultScope: public }
+  provides: []
+  requires: {}
+"#;
+        let slots = amispec_schema::parse_passport_slots(passport).expect("passport");
+        let mut catalog = std::collections::BTreeMap::new();
+        catalog.insert(slots.id.clone(), slots);
+
+        let yaml = with(
+            r#"    loadBalancers:
+      - { id: l7, layer: l7-gateway, provider: cilium-envoy }
+    components:
+      - id: channel
+        passport: test-org/channel-server
+        version: "1.0.0"
+        passportRev: 1
+        topology: { mode: standalone }
+        resources: { cpuCores: 1, memoryMb: 256 }
+        expose:
+          - { endpoint: zenoh, viaBalancer: l7, scope: public, hostname: pool-1.example.io }
+    bindings: []
+"#,
+        );
+        let r = crate::validate_str_with_catalog("t", &yaml, &Options::default(), &catalog);
+        let hits: Vec<_> = r
+            .findings
+            .iter()
+            .filter(|f| f.rule == "expose-l7-protocol")
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", r.findings);
+        assert!(hits[0].message.contains("protocol `tcp`"), "{:?}", hits[0]);
+        assert!(
+            hits[0].message.contains("tlsMode `self-signed-upstream`"),
+            "{:?}",
+            hits[0]
+        );
+        // Without a catalog the rule stays silent — the compiler still fails.
+        assert_rule(&yaml, "expose-l7-protocol", false);
     }
 }

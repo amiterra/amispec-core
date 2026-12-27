@@ -137,6 +137,9 @@ spec:
       version: v1.16.2
   interval: 1h
   values:
+    config:
+      gatewayAPI:
+        enabled: true
     installCRDs: true
 ---
 apiVersion: cert-manager.io/v1
@@ -641,6 +644,7 @@ spec:
             operator: In
             values:
             - dmz-public
+            - flux-system
     hostname: admin.example.io
     name: admin-example-io-http
     port: 80
@@ -654,6 +658,7 @@ spec:
             operator: In
             values:
             - dmz-public
+            - flux-system
     hostname: admin.example.io
     name: admin-example-io-https
     port: 443
@@ -672,6 +677,7 @@ spec:
             operator: In
             values:
             - dmz-public
+            - flux-system
     hostname: example.io
     name: example-io-http
     port: 80
@@ -685,6 +691,7 @@ spec:
             operator: In
             values:
             - dmz-public
+            - flux-system
     hostname: example.io
     name: example-io-https
     port: 443
@@ -1012,9 +1019,14 @@ kind: Service
 metadata:
   annotations:
     amispec.io/floating-ip-ref: fip-01
+    amispec.io/forwarding-mode: ebpf-dsr-maglev
     amispec.io/host-source: none
     amispec.io/host-value: ''
+    amispec.io/lb-provider: cilium-l4-bgp
     amispec.io/path-prefix: /
+    amispec.io/proxy-protocol-v2: 'true'
+    amispec.io/tls-mode-resolved: none
+    amispec.io/vip-reachability: l2-announce
     service.cilium.io/lb-algorithm: maglev
     service.cilium.io/lb-mode: dsr
     service.cilium.io/lb-proxy-protocol: v2
@@ -1033,6 +1045,7 @@ metadata:
   name: web-mqtt
   namespace: dmz-public
 spec:
+  allocateLoadBalancerNodePorts: false
   ports:
   - name: tcp
     port: 1883

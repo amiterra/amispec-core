@@ -107,36 +107,6 @@ impl BalancerMaterializer for CiliumEnvoy {
             },
         }));
 
-        // VIP pool for the generated gateway Service (symmetry with the L4
-        // path): a CIDR `floatingIpRef` becomes pool blocks, so the gateway
-        // address is declarative instead of a Day-2 object. A bare name or IP
-        // emits nothing — the Day-2 inventory owns it, exactly like L4.
-        if let Some(ip) = ctx.lb.floating_ip_ref.as_deref() {
-            if ip.contains('/') {
-                let mut pool_spec = serde_json::Map::new();
-                pool_spec.insert(
-                    "serviceSelector".into(),
-                    json!({
-                        "matchLabels": {
-                            "io.kubernetes.service.name":
-                                format!("cilium-gateway-{}", ctx.lb.id),
-                        }
-                    }),
-                );
-                pool_spec.insert("cidrs".into(), json!([ip]));
-                act.objects.push(json!({
-                    "apiVersion": "cilium.io/v2",
-                    "kind": "CiliumLoadBalancerIPPool",
-                    "metadata": {
-                        "name": ctx.lb.id,
-                        "labels": Value::Object(labels.clone()),
-                        "annotations": Value::Object(annotations.clone()),
-                    },
-                    "spec": Value::Object(pool_spec),
-                }));
-            }
-        }
-
         // Gateway with listeners derived from hostname/subdomain (§1.5).
         // Routes live in component zone namespaces (dmz, …) while the Gateway
         // is centralized in flux-system; attachment is limited to EXACTLY the
@@ -178,6 +148,26 @@ impl BalancerMaterializer for CiliumEnvoy {
                 listeners.push(https);
             }
         }
+        let mut gateway_spec = serde_json::Map::new();
+        gateway_spec.insert("gatewayClassName".into(), json!(ctx.lb.id));
+        gateway_spec.insert("listeners".into(), Value::Array(listeners));
+        if let Some(vip) = &ctx.vip {
+            // One VIP, several Services (Design Doc 0040): the address is
+            // requested explicitly and the generated Service joins the VIP's
+            // sharing group through `spec.infrastructure.annotations`. Cilium
+            // turns `spec.addresses` into the Service's `io.cilium/lb-ipam-ips`,
+            // so `lbipam.cilium.io/ips` is not repeated here.
+            if let Some(addr) = &vip.address {
+                gateway_spec.insert(
+                    "addresses".into(),
+                    json!([{ "type": "IPAddress", "value": addr }]),
+                );
+            }
+            gateway_spec.insert(
+                "infrastructure".into(),
+                json!({ "annotations": vip.sharing_group_annotations(GATEWAY_NAMESPACE) }),
+            );
+        }
         act.objects.push(json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "Gateway",
@@ -187,10 +177,7 @@ impl BalancerMaterializer for CiliumEnvoy {
                 "labels": Value::Object(labels.clone()),
                 "annotations": Value::Object(annotations.clone()),
             },
-            "spec": {
-                "gatewayClassName": ctx.lb.id,
-                "listeners": listeners,
-            },
+            "spec": Value::Object(gateway_spec),
         }));
 
         // TLS chain: ClusterIssuer + Certificates (cert-manager chain itself
@@ -306,6 +293,20 @@ impl BalancerMaterializer for CiliumEnvoy {
         }
         Ok(())
     }
+
+    fn vip_services(&self, ctx: &MaterializeCtx<'_>) -> Vec<VipService> {
+        // The Gateway controller creates `cilium-gateway-<lb-id>` with one
+        // port per listener protocol: HTTP 80 always, HTTPS 443 with TLS.
+        let mut ports = vec![80];
+        if ctx.listener_plans().iter().any(|p| p.secret.is_some()) {
+            ports.push(443);
+        }
+        vec![VipService {
+            namespace: GATEWAY_NAMESPACE.into(),
+            name: format!("cilium-gateway-{}", ctx.lb.id),
+            ports,
+        }]
+    }
 }
 
 /// `allowedRoutes` for the balancer's listeners: only the namespaces its
@@ -322,6 +323,15 @@ pub fn allowed_routes_for(ctx: &MaterializeCtx<'_>) -> Value {
                 .unwrap_or_else(|| "default".to_string())
         })
         .collect();
+    if ctx.strategy == TlsStrategy::PerHostHttp01 {
+        // cert-manager's Gateway HTTP-01 solver creates its challenge
+        // HTTPRoute in the namespace of the Certificate — flux-system, where
+        // the listener's TLS secrets also live. Without this namespace the
+        // route is rejected and no certificate is ever issued. The trust
+        // boundary is unchanged in practice: a workload that can attach routes
+        // from flux-system can already read those secrets.
+        namespaces.push(GATEWAY_NAMESPACE.to_string());
+    }
     namespaces.sort();
     namespaces.dedup();
     json!({

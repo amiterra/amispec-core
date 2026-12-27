@@ -2204,6 +2204,33 @@ pub enum CompileError {
     )]
     VipReachabilityConflict { lb_id: String },
     #[error(
+        "balancers `{balancers}` share VIP `{vip}` but declare different vipReachability — \
+         one VIP has exactly one reachability model"
+    )]
+    SharedVipReachabilityMismatch { vip: String, balancers: String },
+    #[error(
+        "services `{first}` and `{second}` share VIP `{vip}` and both publish port {port} — \
+         Cilium LB IPAM allocates another address on a port conflict"
+    )]
+    SharedVipPortConflict {
+        vip: String,
+        port: u16,
+        first: String,
+        second: String,
+    },
+    #[error(
+        "endpoint `{endpoint}` of component `{component}` has protocol `{protocol}`{tls} — \
+         l7-gateway `{lb_id}` routes HTTP(S) and gRPC only; expose the endpoint through an \
+         l4-balancer (TLS passthrough by SNI is not implemented — Design Doc 0040 §2.1)"
+    )]
+    UnsupportedL7Protocol {
+        component: String,
+        endpoint: String,
+        protocol: String,
+        tls: String,
+        lb_id: String,
+    },
+    #[error(
         "cannot resolve backend port for expose `{endpoint}` of component `{component}` \
          (passport `{passport}`): {reason}"
     )]
