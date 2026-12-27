@@ -328,6 +328,10 @@ pub struct ComponentInstance {
     /// Named volume overrides (`volumes` in the topology schema: wal, ...).
     #[serde(default)]
     pub volumes: BTreeMap<String, VolumeOverride>,
+    /// Image pull Secret reference (`sops://NAME`; ADR-0009: the material is
+    /// install-time, the reference is declarative).
+    #[serde(default, rename = "imagePullSecretRef")]
+    pub image_pull_secret_ref: Option<String>,
 }
 
 /// Topology storage declaration (`storage` in CUE `#VolumeTopologyOverride`):

@@ -757,7 +757,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":2,"shards":null},"workloadOverride":null,"zone":"dmz-public"}'
+    amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"imagePullSecretRef":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":2,"shards":null},"workloadOverride":null,"zone":"dmz-public"}'
   labels:
     amispec.io/cluster-id: local
     amispec.io/component-id: web
@@ -776,7 +776,7 @@ spec:
   template:
     metadata:
       annotations:
-        amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":2,"shards":null},"workloadOverride":null,"zone":"dmz-public"}'
+        amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"imagePullSecretRef":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":2,"shards":null},"workloadOverride":null,"zone":"dmz-public"}'
       labels:
         amispec.io/cluster-id: local
         amispec.io/component-id: web
@@ -801,7 +801,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
+    amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"imagePullSecretRef":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
   labels:
     amispec.io/cluster-id: local
     amispec.io/component-id: keycloak
@@ -819,7 +819,7 @@ spec:
   template:
     metadata:
       annotations:
-        amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
+        amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"imagePullSecretRef":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
       labels:
         amispec.io/cluster-id: local
         amispec.io/component-id: keycloak
@@ -1029,6 +1029,7 @@ metadata:
     amispec.io/stage: 05-applications
     amispec.io/via-balancer: mqtt-l4
     app.kubernetes.io/name: web
+    io.kubernetes.service.name: web-mqtt
   name: web-mqtt
   namespace: dmz-public
 spec:

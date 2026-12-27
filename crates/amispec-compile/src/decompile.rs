@@ -161,6 +161,7 @@ pub fn decompile(docs: &[Value]) -> DecompileReport {
                         bindings: Vec::new(),
                         expose: Vec::new(),
                         workload_override: None,
+                        image_pull_secret_ref: None,
                     }
                 });
                 apply_workload_facts(entry, doc, labels, annotations);
@@ -358,6 +359,7 @@ fn blank_component(id: &str) -> ComponentInstance {
         bindings: Vec::new(),
         expose: Vec::new(),
         workload_override: None,
+        image_pull_secret_ref: None,
     }
 }
 
@@ -609,20 +611,32 @@ fn apply_user_delta(comp: &mut ComponentInstance, delta_json: &str) {
         }
         comp.config = Some(map);
     }
-    if let Some(image) = v
-        .pointer("/workloadOverride/image")
-        .and_then(|x| x.as_str())
-    {
-        let image_digest = v
-            .pointer("/workloadOverride/imageDigest")
+    if let Some(wo) = v.get("workloadOverride").and_then(|x| x.as_object()) {
+        let strs = |key: &str| -> Option<Vec<String>> {
+            wo.get(key).and_then(|x| x.as_array()).map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
+        };
+        let image = wo.get("image").and_then(|x| x.as_str()).map(String::from);
+        let image_digest = wo
+            .get("imageDigest")
             .and_then(|x| x.as_str())
             .map(String::from);
-        comp.workload_override = Some(amispec_schema::WorkloadOverride {
-            image: Some(image.to_string()),
-            image_digest,
-            command: None,
-            args: None,
-        });
+        let command = strs("command");
+        let args = strs("args");
+        if image.is_some() || image_digest.is_some() || command.is_some() || args.is_some() {
+            comp.workload_override = Some(amispec_schema::WorkloadOverride {
+                image,
+                image_digest,
+                command,
+                args,
+            });
+        }
+    }
+    if let Some(r) = v.get("imagePullSecretRef").and_then(|x| x.as_str()) {
+        comp.image_pull_secret_ref = Some(r.to_string());
     }
 }
 

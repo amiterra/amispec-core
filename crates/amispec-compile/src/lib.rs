@@ -633,9 +633,15 @@ fn user_spec_delta(comp: &amispec_schema::ComponentInstance) -> Value {
         "zone": comp.zone,
         "group": comp.group,
         "backupTarget": comp.backup_target,
-        "workloadOverride": comp.workload_override.as_ref().and_then(|w| w.image.as_ref().map(|_| serde_json::json!({
-            "image": w.image
-        }))),
+        // Lossless: the annotation is what `decompile` reads back, so every
+        // user-provided override field must be here (Design 0026 §1.3).
+        "workloadOverride": comp.workload_override.as_ref().map(|w| serde_json::json!({
+            "image": w.image,
+            "imageDigest": w.image_digest,
+            "command": w.command,
+            "args": w.args,
+        })),
+        "imagePullSecretRef": comp.image_pull_secret_ref,
     })
 }
 
@@ -1505,6 +1511,36 @@ fn workload_object(
     pod_spec.insert("containers".into(), json!([container]));
     if !pod_volumes.is_empty() {
         pod_spec.insert("volumes".into(), Value::Array(pod_volumes));
+    }
+    // Image pull secrets (ADR-0009: the material is install-time, the
+    // reference is declarative): the instance reference plus the cluster
+    // policy list, `sops://` stripped, duplicates removed.
+    let mut pull_secrets: Vec<String> = Vec::new();
+    let mut refs: Vec<&str> = Vec::new();
+    if let Some(r) = comp.image_pull_secret_ref.as_deref() {
+        refs.push(r);
+    }
+    if let Some(list) = cluster
+        .security
+        .as_ref()
+        .and_then(|sec| sec.image_pull_secret_refs.as_ref())
+    {
+        refs.extend(list.iter().map(String::as_str));
+    }
+    for raw in refs {
+        let name = raw.strip_prefix("sops://").unwrap_or(raw).trim();
+        if !name.is_empty() && !pull_secrets.iter().any(|n| n == name) {
+            pull_secrets.push(name.to_string());
+        }
+    }
+    if !pull_secrets.is_empty() {
+        pod_spec.insert(
+            "imagePullSecrets".into(),
+            json!(pull_secrets
+                .iter()
+                .map(|n| json!({ "name": n }))
+                .collect::<Vec<_>>()),
+        );
     }
     // Pod-level security context: only when the passport declares one
     // (hand-written stacks without hardening don't get platform defaults).
@@ -2479,5 +2515,97 @@ clusters:
         assert_eq!(short_hash("abc"), short_hash("abc"));
         assert_eq!(short_hash("abc").len(), 8);
         assert_ne!(short_hash("abc"), short_hash("abd"));
+    }
+
+    #[test]
+    fn image_pull_secret_ref_renders_pod_secret_and_roundtrips() {
+        // ADR-0009: the material is install-time, the reference is declarative —
+        // the pod must carry imagePullSecrets (instance ref + cluster policy,
+        // `sops://` stripped, deduped) and the provenance delta must stay
+        // lossless so `decompile` can rebuild the user values.
+        let yaml = r#"
+apiVersion: topology.amispec.io/v1
+kind: TopologyBlueprint
+metadata: { publisher: test-org, projectId: demo, organization: ex }
+clusters:
+  - id: local
+    name: Local
+    domain: example.local
+    security: { sopsRecipients: [age1abc], imagePullSecretRefs: [sops://ghcr-pull, sops://mirror] }
+    cni: { engine: cilium-ebpf, clusterMeshId: 1 }
+    nodes:
+      - id: n1
+        role: control-plane-worker
+        hardware: { arch: amd64, cpuCores: 2, memoryMb: 4096, disks: [] }
+    loadBalancers: []
+    components:
+      - id: web
+        passport: test-org/stateless-app
+        version: "1.0.0"
+        passportRev: 1
+        imagePullSecretRef: sops://ghcr-pull
+        topology: { mode: standalone, replicas: 1 }
+        resources: { cpuCores: 1, memoryMb: 256 }
+        workloadOverride:
+          args: [run, --modes, router,serve]
+        bindings: []
+    bindings: []
+"#;
+        let topology = parse_topology(yaml).unwrap();
+        let out = compile(&topology, &mini_passports(), &Options::dry()).unwrap();
+        let render: String = out
+            .files
+            .iter()
+            .map(|f| f.contents.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(render.contains("imagePullSecrets:"), "pod references pull secrets");
+        assert_eq!(
+            render.matches("- name: ghcr-pull").count(),
+            1,
+            "instance ref and cluster policy ref are deduped"
+        );
+        assert!(render.contains("- name: mirror"), "cluster policy ref is included");
+        assert!(render.contains("imagePullSecretRef"), "delta carries the ref");
+        assert!(render.contains("--modes"), "delta carries the override args");
+
+        // Round-trip: what Git holds must decompile back to the user values.
+        use serde::Deserialize as _;
+        let mut docs: Vec<serde_yaml::Value> = Vec::new();
+        for f in &out.files {
+            for doc in serde_yaml::Deserializer::from_str(&f.contents) {
+                docs.push(serde_yaml::Value::deserialize(doc).unwrap());
+            }
+        }
+        let rebuilt = decompile(&docs).topology.expect("decompiled topology");
+        let comp = &rebuilt.clusters[0].components[0];
+        assert_eq!(comp.id, "web");
+        assert_eq!(
+            comp.image_pull_secret_ref.as_deref(),
+            Some("sops://ghcr-pull"),
+            "pull secret reference survives decompile"
+        );
+        let args = comp
+            .workload_override
+            .as_ref()
+            .and_then(|w| w.args.clone())
+            .expect("override args survive decompile");
+        assert_eq!(args, vec!["run", "--modes", "router", "serve"]);
+    }
+
+    #[test]
+    fn no_pull_secret_ref_renders_no_pod_secret() {
+        let out = compile(&mini_topology(), &mini_passports(), &Options::dry()).unwrap();
+        let render: String = out
+            .files
+            .iter()
+            .map(|f| f.contents.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !render.contains("imagePullSecrets:"),
+            "no reference means no pod-level secret list"
+        );
     }
 }

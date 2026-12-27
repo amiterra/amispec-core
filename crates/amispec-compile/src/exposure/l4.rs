@@ -13,6 +13,17 @@ use crate::CompileError;
 use amispec_schema::LoadBalancer;
 use serde_json::{Map, Value, json};
 
+/// Service identity (GR B6): named after the component when it exposes exactly
+/// one endpoint, `<component>-<endpoint>` otherwise. Shared by the Service
+/// builder and the L2 announcement policy so the two cannot diverge.
+pub(crate) fn l4_service_name(component_id: &str, endpoint: &str, exposure_count: usize) -> String {
+    if exposure_count == 1 {
+        component_id.to_string()
+    } else {
+        format!("{component_id}-{endpoint}")
+    }
+}
+
 pub struct CiliumL4Bgp;
 pub struct K3sServiceLb;
 
@@ -217,13 +228,15 @@ fn l4_services(
             }]),
         );
 
-        // Service identity (GR B6): named after the component when it exposes
-        // exactly one endpoint; `<component>-<endpoint>` otherwise.
-        let svc_name = if ex.component_exposure_count == 1 {
-            ex.component.id.clone()
-        } else {
-            format!("{}-{}", ex.component.id, ex.expose.endpoint)
-        };
+        let svc_name = l4_service_name(
+            &ex.component.id,
+            &ex.expose.endpoint,
+            ex.component_exposure_count,
+        );
+        // The L2 announcement policy selects these Services by this reserved
+        // key — without the label the policy matches nothing and the VIP is
+        // never announced (Design Doc 0025 §3.11).
+        labels.insert("io.kubernetes.service.name".into(), json!(svc_name));
         out.objects.push(json!({
             "apiVersion": "v1",
             "kind": "Service",

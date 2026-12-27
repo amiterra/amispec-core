@@ -107,6 +107,36 @@ impl BalancerMaterializer for CiliumEnvoy {
             },
         }));
 
+        // VIP pool for the generated gateway Service (symmetry with the L4
+        // path): a CIDR `floatingIpRef` becomes pool blocks, so the gateway
+        // address is declarative instead of a Day-2 object. A bare name or IP
+        // emits nothing — the Day-2 inventory owns it, exactly like L4.
+        if let Some(ip) = ctx.lb.floating_ip_ref.as_deref() {
+            if ip.contains('/') {
+                let mut pool_spec = serde_json::Map::new();
+                pool_spec.insert(
+                    "serviceSelector".into(),
+                    json!({
+                        "matchLabels": {
+                            "io.kubernetes.service.name":
+                                format!("cilium-gateway-{}", ctx.lb.id),
+                        }
+                    }),
+                );
+                pool_spec.insert("cidrs".into(), json!([ip]));
+                act.objects.push(json!({
+                    "apiVersion": "cilium.io/v2",
+                    "kind": "CiliumLoadBalancerIPPool",
+                    "metadata": {
+                        "name": ctx.lb.id,
+                        "labels": Value::Object(labels.clone()),
+                        "annotations": Value::Object(annotations.clone()),
+                    },
+                    "spec": Value::Object(pool_spec),
+                }));
+            }
+        }
+
         // Gateway with listeners derived from hostname/subdomain (§1.5).
         // Routes live in component zone namespaces (dmz, …) while the Gateway
         // is centralized in flux-system; attachment is limited to EXACTLY the

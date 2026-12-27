@@ -675,4 +675,162 @@ fn v5_unresolved_endpoint_fails_fast() {
         matches!(err, CompileError::UnresolvedEndpoint { .. }),
         "{err}"
     );
+
+}
+
+#[test]
+fn l2_policy_selects_single_expose_l4_service_by_its_real_name() {
+    // A component with exactly ONE expose gets a Service named after the
+    // component (GR B6). The L2 policy must select that name, and the Service
+    // must carry the reserved `io.kubernetes.service.name` label — otherwise
+    // the policy matches nothing and the VIP is never announced.
+    let yaml = r#"
+apiVersion: topology.amispec.io/v1
+kind: TopologyBlueprint
+metadata: { publisher: test-org, projectId: demo, organization: ex }
+clusters:
+  - id: local
+    name: Local
+    domain: example.io
+    security: { sopsRecipients: [age1abc] }
+    cni: { engine: cilium-ebpf, clusterMeshId: 1 }
+    nodes:
+      - id: n1
+        role: control-plane-worker
+        hardware: { arch: amd64, cpuCores: 2, memoryMb: 4096, disks: [] }
+    loadBalancers:
+      - id: tcp-l4
+        layer: l4-balancer
+        provider: cilium-l4-bgp
+        forwardingMode: snat
+        floatingIpRef: 65.108.237.150/32
+        vipReachability: l2-announce
+    components:
+      - id: channel
+        passport: test-org/stateless-app
+        version: "1.0.0"
+        passportRev: 1
+        topology: { mode: standalone, replicas: 1 }
+        resources: { cpuCores: 1, memoryMb: 256 }
+        expose:
+          - { endpoint: web, viaBalancer: tcp-l4, scope: public }
+        bindings: []
+    bindings: []
+"#;
+    fn at<'a>(v: &'a serde_yaml::Value, path: &[&str]) -> Option<&'a serde_yaml::Value> {
+        let mut cur = v;
+        for key in path {
+            cur = cur.get(key)?;
+        }
+        Some(cur)
+    }
+
+    let topo = parse_topology(yaml).expect("parse");
+    let out = compile(&topo, &passports(), &Options::dry()).expect("compile");
+
+    let mut services = Vec::new();
+    let mut policies = Vec::new();
+    for f in &out.files {
+        for doc in serde_yaml::Deserializer::from_str(&f.contents) {
+            use serde::Deserialize as _;
+            let v = serde_yaml::Value::deserialize(doc).unwrap();
+            let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+            if kind == "Service"
+                && at(&v, &["spec", "type"]).and_then(|t| t.as_str()) == Some("LoadBalancer")
+            {
+                services.push(v);
+            } else if kind == "CiliumL2AnnouncementPolicy" {
+                policies.push(v);
+            }
+        }
+    }
+    assert_eq!(services.len(), 1, "one LoadBalancer Service");
+    let svc = &services[0];
+    assert_eq!(
+        at(svc, &["metadata", "name"]).and_then(|n| n.as_str()),
+        Some("channel"),
+        "single expose keeps the component name"
+    );
+    assert_eq!(
+        at(svc, &["metadata", "labels", "io.kubernetes.service.name"]).and_then(|n| n.as_str()),
+        Some("channel"),
+        "the Service carries the reserved label the policy selects on"
+    );
+    assert_eq!(policies.len(), 1, "one L2 policy");
+    let exprs = at(&policies[0], &["spec", "serviceSelector", "matchExpressions"])
+        .and_then(|v| v.as_sequence())
+        .expect("policy selects by service name");
+    let values: Vec<&str> = exprs
+        .first()
+        .and_then(|e| e.get("values"))
+        .and_then(|v| v.as_sequence())
+        .map(|s| s.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(values, vec!["channel"], "policy names the real Service");
+
+    let render = render_tree(&out.files);
+    assert!(render.contains("cidrs:"), "CIDR form populates the IP pool");
+    assert!(render.contains("65.108.237.150/32"), "the VIP CIDR is emitted");
+}
+
+#[test]
+fn l7_gateway_vip_pool_is_emitted_for_a_cidr_floating_ip_ref() {
+    // Symmetry with L4: a CIDR floatingIpRef on the L7 balancer materializes a
+    // CiliumLoadBalancerIPPool selecting the generated gateway Service, so the
+    // gateway address is declarative. A bare name emits no pool (Day-2).
+    let base = r#"
+apiVersion: topology.amispec.io/v1
+kind: TopologyBlueprint
+metadata: { publisher: test-org, projectId: demo, organization: ex }
+clusters:
+  - id: local
+    name: Local
+    domain: example.io
+    security: { sopsRecipients: [age1abc] }
+    cni: { engine: cilium-ebpf, clusterMeshId: 1 }
+    nodes:
+      - id: n1
+        role: control-plane-worker
+        hardware: { arch: amd64, cpuCores: 2, memoryMb: 4096, disks: [] }
+    loadBalancers:
+      - id: console-l7
+        layer: l7-gateway
+        provider: cilium-envoy
+        tls: letsencrypt-http01
+        vipReachability: l2-announce
+FLOATING
+    components:
+      - id: console
+        passport: test-org/stateless-app
+        version: "1.0.0"
+        passportRev: 1
+        topology: { mode: standalone, replicas: 1 }
+        resources: { cpuCores: 1, memoryMb: 256 }
+        expose:
+          - { endpoint: web, viaBalancer: console-l7, scope: public, hostname: console.example.io }
+        bindings: []
+    bindings: []
+"#;
+    let with_cidr = base.replace("FLOATING", "        floatingIpRef: 65.108.237.150/32");
+    let topo = parse_topology(&with_cidr).expect("parse");
+    let out = compile(&topo, &passports(), &Options::dry()).expect("compile");
+    let render = render_tree(&out.files);
+    assert!(
+        render.contains("kind: CiliumLoadBalancerIPPool"),
+        "the gateway VIP pool is materialized"
+    );
+    assert!(render.contains("65.108.237.150/32"), "pool carries the CIDR");
+    assert!(
+        render.contains("cilium-gateway-console-l7"),
+        "pool selects the generated gateway Service"
+    );
+
+    let bare = base.replace("FLOATING", "        floatingIpRef: fip-01");
+    let topo = parse_topology(&bare).expect("parse");
+    let out = compile(&topo, &passports(), &Options::dry()).expect("compile");
+    let render = render_tree(&out.files);
+    assert!(
+        !render.contains("kind: CiliumLoadBalancerIPPool"),
+        "a bare name stays a Day-2 concern (no pool)"
+    );
 }

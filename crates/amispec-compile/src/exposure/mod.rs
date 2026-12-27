@@ -455,9 +455,18 @@ pub fn materialize(
                         lb_id: lb.id.clone(),
                     });
                 }
+                // Same naming rule as the Service builder (l4.rs) — a
+                // single-expose component's Service is named after the
+                // component, not `<component>-<endpoint>`.
                 let svc_names: Vec<String> = group
                     .iter()
-                    .map(|ex| format!("{}-{}", ex.component.id, ex.expose.endpoint))
+                    .map(|ex| {
+                        l4::l4_service_name(
+                            &ex.component.id,
+                            &ex.expose.endpoint,
+                            ex.component_exposure_count,
+                        )
+                    })
                     .collect();
                 artifacts
                     .activation
@@ -1087,6 +1096,7 @@ mod tests {
             bindings: vec![],
             expose: vec![],
             workload_override: None,
+            image_pull_secret_ref: None,
         }
     }
 
@@ -1203,5 +1213,13 @@ mod tests {
         let json = security_policy_json(&e).unwrap();
         assert!(json.contains("oidc"));
         assert!(json.contains("500"));
+    }
+
+    #[test]
+    fn l4_service_name_follows_exposure_count() {
+        // GR B6: one expose → the component name; several → `<component>-<endpoint>`.
+        assert_eq!(l4::l4_service_name("channel", "zenoh", 1), "channel");
+        assert_eq!(l4::l4_service_name("channel", "zenoh", 2), "channel-zenoh");
+        assert_eq!(l4::l4_service_name("channel", "api", 2), "channel-api");
     }
 }

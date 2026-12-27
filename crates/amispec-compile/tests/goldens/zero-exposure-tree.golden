@@ -99,7 +99,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   annotations:
-    amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
+    amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"imagePullSecretRef":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
   labels:
     amispec.io/cluster-id: local
     amispec.io/component-id: web
@@ -117,7 +117,7 @@ spec:
   template:
     metadata:
       annotations:
-        amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
+        amispec.io/user-spec-delta: '{"backupTarget":null,"config":null,"group":null,"imagePullSecretRef":null,"resources":{"cpuCores":1.0,"memoryMb":256},"topology":{"committedReplicas":null,"mode":"standalone","replicas":null,"shards":null},"workloadOverride":null,"zone":null}'
       labels:
         amispec.io/cluster-id: local
         amispec.io/component-id: web
