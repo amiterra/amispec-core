@@ -1319,6 +1319,26 @@ pub fn cert_manager_chain(cluster: &Cluster, provenance: bool) -> Vec<Value> {
             },
             },
         }),
+        json!({
+            "apiVersion": "cilium.io/v2",
+            "kind": "CiliumNetworkPolicy",
+            "metadata": {
+                "name": format!("{}-acme-solver-ingress", cluster.id),
+                "namespace": GATEWAY_NAMESPACE,
+                "labels": labels_v,
+            },
+            "spec": {
+                // cert-manager creates the HTTP-01 solver pods in the
+                // Certificate's namespace (the Gateway's, `flux-system`),
+                // where the GitOps controller's NetworkPolicies deny ingress
+                // by default. The Gateway proxy carries the reserved
+                // `ingress` identity and must reach them.
+                "endpointSelector": {
+                    "matchLabels": { "acme.cert-manager.io/http01-solver": "true" }
+                },
+                "ingress": [{ "fromEntities": ["ingress"] }],
+            }
+        }),
     ]
 }
 

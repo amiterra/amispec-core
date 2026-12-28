@@ -142,6 +142,22 @@ spec:
         enabled: true
     installCRDs: true
 ---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  labels:
+    amispec.io/cluster-id: local
+    amispec.io/stage: 02-operators-and-networking
+  name: local-acme-solver-ingress
+  namespace: flux-system
+spec:
+  endpointSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: 'true'
+  ingress:
+  - fromEntities:
+    - ingress
+---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata:
@@ -168,6 +184,7 @@ spec:
           - kind: Gateway
             name: main-l7
             namespace: flux-system
+          serviceType: ClusterIP
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate

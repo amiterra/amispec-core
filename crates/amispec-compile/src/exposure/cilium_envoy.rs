@@ -402,6 +402,9 @@ fn cluster_issuer(
         _ => json!({
             "http01": {
                 "gatewayHTTPRoute": {
+                    // The Gateway routes to the solver pods directly, so the
+                    // solver Service needs no node port.
+                    "serviceType": "ClusterIP",
                     "parentRefs": [{
                         "name": ctx.lb.id,
                         "namespace": GATEWAY_NAMESPACE,
