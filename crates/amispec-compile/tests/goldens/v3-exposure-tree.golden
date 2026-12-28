@@ -134,7 +134,7 @@ spec:
         kind: HelmRepository
         name: jetstack
         namespace: cert-manager
-      version: v1.16.2
+      version: v1.22.0
   interval: 1h
   values:
     config:
@@ -1088,6 +1088,15 @@ spec:
     - k8sService:
         namespace: kube-system
         serviceName: kube-dns
+  - endpointSelector:
+      matchLabels:
+        k8s-app: kube-dns
+    toEntities:
+    - world
+    toPorts:
+    - ports:
+      - port: '53'
+        protocol: ANY
   endpointSelector: {}
 ---
 apiVersion: cilium.io/v2

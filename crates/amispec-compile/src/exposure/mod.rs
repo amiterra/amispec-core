@@ -38,8 +38,11 @@ pub const GATEWAY_NAMESPACE: &str = "flux-system";
 pub const CERT_MANAGER_NAMESPACE: &str = "cert-manager";
 /// Secret name suffix for TLS secrets (`<lb-id>-tls`).
 pub const TLS_SECRET_SUFFIX: &str = "tls";
-/// Pinned cert-manager chart version compiled into the HelmRelease.
-pub const CERT_MANAGER_CHART_VERSION: &str = "v1.16.2";
+/// Pinned cert-manager chart version compiled into the HelmRelease. The
+/// compiled values need `config.gatewayAPI` (cert-manager 1.21+), and the
+/// release has to support the cluster's Kubernetes version: 1.22 is tested on
+/// 1.34-1.37.
+pub const CERT_MANAGER_CHART_VERSION: &str = "v1.22.0";
 
 /// Stage directory: operators & networking (activation, gateways, TLS chain).
 pub const STAGE_OPS: &str = "02-operators-and-networking";
@@ -1304,10 +1307,12 @@ pub fn cert_manager_chain(cluster: &Cluster, provenance: bool) -> Vec<Value> {
                         },
                     },
                 },
-                // The Gateway API HTTP-01 solver is opt-in in cert-manager (1.15+):
-            // without it the `gatewayHTTPRoute` solver of the compiled
-            // ClusterIssuer cannot create its challenge route and no
-            // certificate is ever issued.
+            // The Gateway API HTTP-01 solver is opt-in (`config.gatewayAPI`,
+            // cert-manager 1.21+): without it the `gatewayHTTPRoute` solver of
+            // the compiled ClusterIssuer cannot create its challenge route and
+            // no certificate is ever issued. An older chart rejects the field
+            // and the controller exits on startup (strict decoding), so the
+            // pin and these values move together.
             "values": {
                 "installCRDs": true,
                 "config": { "gatewayAPI": { "enabled": true } },

@@ -217,6 +217,15 @@ spec:
     - k8sService:
         namespace: kube-system
         serviceName: kube-dns
+  - endpointSelector:
+      matchLabels:
+        k8s-app: kube-dns
+    toEntities:
+    - world
+    toPorts:
+    - ports:
+      - port: '53'
+        protocol: ANY
   endpointSelector: {}
 ---
 apiVersion: cilium.io/v2

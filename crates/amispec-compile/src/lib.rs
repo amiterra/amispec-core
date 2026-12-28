@@ -992,6 +992,9 @@ fn probe_object(p: &ProbeDecl) -> Value {
             if let Some(path) = &p.path {
                 h.insert("path".into(), json!(path));
             }
+            if let Some(scheme) = &p.scheme {
+                h.insert("scheme".into(), json!(scheme));
+            }
             m.insert("httpGet".into(), Value::Object(h));
         }
         _ => {
@@ -1987,6 +1990,15 @@ fn network_policies(
                         "k8sService": { "namespace": "kube-system", "serviceName": "kube-dns" }
                     }],
                     "toPorts": [{ "ports": [{ "port": "53", "protocol": "ANY" }] }]
+                },
+                {
+                    // CoreDNS forwards to the node's upstream resolvers: a
+                    // kube-system egress lockdown without this rule makes
+                    // every external name in the cluster fail with SERVFAIL
+                    // (found on the platform node, 2026-12-27).
+                    "endpointSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
+                    "toEntities": ["world"],
+                    "toPorts": [{ "ports": [{ "port": "53", "protocol": "ANY" }] }]
                 }
             ]
         }
@@ -2634,5 +2646,24 @@ clusters:
             !render.contains("imagePullSecrets:"),
             "no reference means no pod-level secret list"
         );
+    }
+
+    #[test]
+    fn http_probe_emits_the_declared_scheme() {
+        let p = ProbeDecl {
+            probe_type: "http".into(),
+            port: Some(8443),
+            path: Some("/health".into()),
+            scheme: Some("HTTPS".into()),
+            command: Vec::new(),
+            period_seconds: None,
+            timeout_seconds: None,
+            failure_threshold: None,
+            initial_delay_seconds: None,
+        };
+        let v = probe_object(&p);
+        assert_eq!(v["httpGet"]["scheme"], "HTTPS");
+        let plain = probe_object(&ProbeDecl { scheme: None, ..p });
+        assert!(plain["httpGet"].get("scheme").is_none());
     }
 }

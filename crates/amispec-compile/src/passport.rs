@@ -175,6 +175,7 @@ pub struct ProbeDecl {
     pub probe_type: String,
     pub port: Option<u16>,
     pub path: Option<String>,
+    pub scheme: Option<String>,
     pub command: Vec<String>,
     pub period_seconds: Option<u32>,
     pub timeout_seconds: Option<u32>,
@@ -502,6 +503,7 @@ impl PassportSummary {
                 probe_type: p.get("type").and_then(|x| x.as_str()).unwrap_or("http").to_string(),
                 port: p.get("port").and_then(|x| x.as_u64()).map(|v| v as u16),
                 path: p.get("path").and_then(|x| x.as_str()).map(String::from),
+                scheme: p.get("scheme").and_then(|x| x.as_str()).map(String::from),
                 command: p
                     .get("command")
                     .and_then(|x| x.as_sequence())
@@ -870,6 +872,39 @@ interfaces:
         assert_eq!(p.endpoint_port("web"), Some(8080));
         assert_eq!(p.endpoint_port("admin"), Some(9090));
         assert_eq!(p.endpoint_port("missing"), None);
+    }
+
+    #[test]
+    fn probe_scheme_is_parsed() {
+        let raw = r#"
+apiVersion: catalog.amispec.io/v1
+kind: ComponentPassport
+metadata: { id: demo-api, publisher: test-org, title: API, description: Test fixture, version: "1.0.0", passportRev: 1, category: application, archetype: stateless-app }
+workload:
+  engine: k8s-deployment
+  priorityClass: stateless-web
+  container:
+    image: docker.io/library/busybox:stable
+    imageDigest: 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  probes:
+    startup: { type: http, port: 8443, path: /health, scheme: HTTPS, failureThreshold: 30, periodSeconds: 2 }
+    liveness: { type: http, port: 8443, path: /health, scheme: HTTPS, localProcessOnly: true }
+    readiness: { type: http, port: 8080, path: /ready }
+interfaces:
+  egressDefaultMode: graph-only
+  endpoints:
+    - { name: api, protocol: tcp, containerPort: 8443, role: management, defaultScope: public }
+  provides: []
+  requires: {}
+"#;
+        let p = PassportSummary::from_passport_yaml(raw).unwrap();
+        assert_eq!(p.probes.startup.unwrap().scheme.as_deref(), Some("HTTPS"));
+        assert_eq!(p.probes.liveness.unwrap().scheme.as_deref(), Some("HTTPS"));
+        assert_eq!(
+            p.probes.readiness.unwrap().scheme,
+            None,
+            "an absent scheme keeps the Kubernetes default"
+        );
     }
 
     #[test]
