@@ -1990,17 +1990,32 @@ fn network_policies(
                         "k8sService": { "namespace": "kube-system", "serviceName": "kube-dns" }
                     }],
                     "toPorts": [{ "ports": [{ "port": "53", "protocol": "ANY" }] }]
-                },
-                {
-                    // CoreDNS forwards to the node's upstream resolvers: a
-                    // kube-system egress lockdown without this rule makes
-                    // every external name in the cluster fail with SERVFAIL
-                    // (found on the platform node, 2026-12-27).
-                    "endpointSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
-                    "toEntities": ["world"],
-                    "toPorts": [{ "ports": [{ "port": "53", "protocol": "ANY" }] }]
                 }
             ]
+        }
+    }),
+    json!({
+        "apiVersion": "cilium.io/v2",
+        "kind": "CiliumNetworkPolicy",
+        "metadata": {
+            "name": format!("{cluster_id}-kube-dns-upstream"),
+            "namespace": "kube-system",
+            "labels": {
+                LABEL_CLUSTER_ID: cluster_id,
+                LABEL_STAGE: "06-zero-trust-and-observability",
+            }
+        },
+        "spec": {
+            // CoreDNS forwards to the node's upstream resolvers, which the
+            // guard above does not allow: without this policy every external
+            // name in the cluster fails with SERVFAIL (found on the platform
+            // node, 2026-12-27). A separate policy, because a namespaced
+            // CiliumNetworkPolicy rule has no `endpointSelector` of its own.
+            "endpointSelector": { "matchLabels": { "k8s-app": "kube-dns" } },
+            "egress": [{
+                "toEntities": ["world"],
+                "toPorts": [{ "ports": [{ "port": "53", "protocol": "ANY" }] }]
+            }]
         }
     })];
     for c in comps {

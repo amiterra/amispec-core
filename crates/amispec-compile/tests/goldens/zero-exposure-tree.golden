@@ -217,16 +217,27 @@ spec:
     - k8sService:
         namespace: kube-system
         serviceName: kube-dns
-  - endpointSelector:
-      matchLabels:
-        k8s-app: kube-dns
-    toEntities:
+  endpointSelector: {}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  labels:
+    amispec.io/cluster-id: local
+    amispec.io/stage: 06-zero-trust-and-observability
+  name: local-kube-dns-upstream
+  namespace: kube-system
+spec:
+  egress:
+  - toEntities:
     - world
     toPorts:
     - ports:
       - port: '53'
         protocol: ANY
-  endpointSelector: {}
+  endpointSelector:
+    matchLabels:
+      k8s-app: kube-dns
 ---
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
